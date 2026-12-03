@@ -55,7 +55,7 @@ def main():
 
     missing = [i for i in originals if i not in by_source]
     resent = {i: len(v) for i, v in by_source.items() if i in originals and len(v) > 1}
-    mismatches, masked, leaks = collections.Counter(), 0, 0
+    mismatches, masked, leaks, truncated = collections.Counter(), 0, 0, 0
     for oid, rows in by_source.items():
         o = originals.get(oid)
         if not o:
@@ -66,9 +66,13 @@ def main():
         for k in COMPARE:
             if r.get(k) != o.get(k):
                 mismatches[k] += 1
+        msg, orig = r.get("message") or "", o.get("message") or ""
+        if (r.get("details") or {}).get("message_truncated"):
+            truncated += 1
+            orig = orig[:len(msg)]                  # long messages are cut at 8,192 characters on purpose
         if r.get("pii_masked"):
             masked += 1
-        elif r.get("message") != o.get("message"):
+        elif msg != orig:
             mismatches["message"] += 1
     for r in out:
         text = (r.get("message") or "") + " " + json.dumps(r.get("details") or {})
@@ -84,6 +88,7 @@ def main():
     print(f"sent more than once       {len(resent)}  (a client re-send makes new ids; delete data/out to start clean)")
     print(f"lines cut off by a crash  {broken}")
     print(f"field mismatches          {dict(mismatches) or 0}")
+    print(f"long messages cut at 8 KB {truncated}")
     print(f"rows with masked PII      {masked}")
     print(f"possible unmasked PII     {leaks}")
     ok = not missing and all(n == 1 for n in ids.values()) and not mismatches and not leaks

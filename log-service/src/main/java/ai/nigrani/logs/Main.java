@@ -73,6 +73,9 @@ public final class Main {
         p.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);        // committed only after the sink stored the batch
         p.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         p.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, Writer.BATCH_ROWS);
+        // A writer that crashed is noticed after 10 s (default 45 s), so a restarted one takes over quickly.
+        p.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 10_000);
+        p.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 3_000);
         p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
         p.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
         FileSink sink = new FileSink(cfg.outDir());
