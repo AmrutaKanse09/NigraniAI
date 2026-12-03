@@ -1,22 +1,28 @@
 # NigraniAI log service
 
 Receives a client's application logs in the client's own format, masks personal data, queues them in
-**Kafka**, and writes them out in the [NigraniAI Log Format](../docs/log-format.md). Java 21.
+**Kafka**, and stores them in **ClickHouse** in the [NigraniAI Log Format](../docs/log-format.md). Java 21.
 
 ```
-client app ──POST /ingest──► RECEIVER ──► Kafka topic ──► WRITER ──► data/out/<client>/activity-YYYY-MM-DD.ndjson
+client app ──POST /ingest──► RECEIVER ──► Kafka topic ──► WRITER ──► ClickHouse  nigrani.activity_logs
               (API key)      check key        "nigrani.logs"   batches of 1,000 / 0.5 s
-                             map fields       7 days / 1 GB     skips ids already written
+                             map fields       7 days / 1 GB     skips ids already stored
                              validate                           commits to Kafka only after
-                             mask personal data                 the file is safely on disk
+                             mask personal data                 ClickHouse has it on disk
 ```
+
+Why this shape scales: Kafka absorbs bursts and lets more writers run side by side; ClickHouse stores logs
+compressed (ShopSmart's logs take 1/17 of their size) and counts or searches billions of rows quickly. Many
+clients share one table, kept apart by `client_id`. Rows are kept 400 days (DPDP Rules, Rule 8(3) asks for
+one year), then removed automatically.
 
 **Nothing is lost and nothing is doubled.** The receiver says "accepted" only after Kafka has stored every
-line (`acks=all`, idempotent producer). The writer tells Kafka a batch is done only after it is on disk
-(`fsync`). After a crash it re-reads the unfinished batch and skips ids it already wrote.
+line (`acks=all`, idempotent producer). The writer tells Kafka a batch is done only after ClickHouse has it on
+disk. After a crash it re-reads the unfinished batch and skips ids ClickHouse already holds. If ClickHouse is
+down, logs wait in Kafka and the writer retries until it is back.
 
-Today the writer saves to **local files**. Saving to Supabase (`guardrail.activity_logs`, which the dashboard
-reads) is the next step: a new `Sink` class, with nothing else changing.
+The dashboard still reads logs from Supabase; switching it to ClickHouse is the next step. For machines without
+Docker, `NIGRANI_SINK=file` writes local NDJSON files instead of ClickHouse.
 
 ## 1. What you need
 
@@ -27,15 +33,16 @@ reads) is the next step: a new `Sink` class, with nothing else changing.
 | Docker Desktop | any recent, **running** | `docker info` |
 | Python | 3.10+ (only for the test tools) | `python3 --version` (Windows: `py --version`) |
 
-Give Docker Desktop at least 3 GB of memory (Settings → Resources). While running, Kafka uses about
-0.6 GB, Kafka UI 0.3 GB and the log service 0.3 GB; on disk, 3-4 GB including Docker itself.
+Give Docker Desktop **4 GB** of memory (Settings → Resources). While running: Kafka about 0.6 GB, Kafka UI
+0.3 GB, ClickHouse up to 1 GB (capped; `clickhouse/low-memory*.xml` tune it for small machines), the log
+service 0.3 GB. On disk, about 4-5 GB including Docker itself.
 
 ## 2. Run it
 
 From the `log-service/` folder. Windows PowerShell commands are the same unless shown.
 
 ```bash
-docker compose up -d                 # Kafka + Kafka UI (first time: downloads ~0.7 GB)
+docker compose up -d                 # Kafka, Kafka UI, ClickHouse (first time: downloads ~1.2 GB)
 mvn -q package                       # builds target/log-service.jar and runs the tests
 
 java -jar target/log-service.jar keygen shopsmart
@@ -51,7 +58,10 @@ java -jar target/log-service.jar all # receiver + writer → http://localhost:80
 |---|---|
 | http://localhost:8095/health | `{"ok":true,"kafka":"up",…}` |
 | http://localhost:8080 | Kafka UI: topic `nigrani.logs`, its messages, and the `nigrani-writer` group's lag |
-| `data/out/shopsmart/` | the written logs, one file per day |
+| http://localhost:8123/play | ClickHouse query page (user `nigrani`, password `nigrani-local`), e.g. `SELECT service, count() FROM nigrani.activity_logs GROUP BY service` |
+
+All three listen on this computer only (127.0.0.1). The ClickHouse password in `docker-compose.yml` is for a
+laptop; set a real one anywhere else.
 
 Stop: Ctrl+C, then `docker compose down` (keeps queued logs) or `docker compose down -v` (deletes them).
 
@@ -119,13 +129,15 @@ python3 tools/export_shopsmart_sample.py --env ../dashboard/.env --rows 2000
 # 2. Send them, adding made-up personal data to 100 lines to watch it being masked
 python3 tools/send_logs.py data/shopsmart-sample.ndjson --key nlk_… --inject-pii 100
 
-# 3. Compare what was written with the originals
-python3 tools/verify_output.py
+# 3. Compare what ClickHouse holds with the originals
+python3 tools/verify_output.py --clickhouse shopsmart
 #  missing 0 · duplicate ids 0 · field mismatches 0 · possible unmasked PII 0 · RESULT PASS
 ```
 
-To see that a crash loses nothing, press Ctrl+C on the log service while step 2 is running. Start it again,
-let `send_logs.py` retry, and run step 3. Delete `data/out/` before a fresh run.
+Tested this way: 2,000 ShopSmart lines with made-up personal data in 100; 20,000 lines with the writer killed
+3 times while catching up (2 replays caught, 0 duplicates); and 20,000 lines with ClickHouse switched off for
+20 seconds mid-stream (all arrived once it was back). To start clean:
+`curl -u nigrani:nigrani-local localhost:8123 --data-binary "TRUNCATE TABLE nigrani.activity_logs"`.
 
 `data/` is git-ignored: the samples can hold the test shop's personal data.
 
@@ -138,7 +150,10 @@ let `send_logs.py` retry, and run step 3. Delete `data/out/` before a fresh run.
 | `NIGRANI_TOPIC_PARTITIONS` | `3` | partitions when the topic is first created |
 | `NIGRANI_PORT` | `8095` | receiver HTTP port |
 | `NIGRANI_CLIENTS` | `config/clients.json` | client keys and mappings |
-| `NIGRANI_OUT` | `data/out` | where the writer saves files |
+| `NIGRANI_SINK` | `clickhouse` | `clickhouse`, or `file` for local NDJSON files |
+| `NIGRANI_CLICKHOUSE_URL` | `http://localhost:8123` | ClickHouse HTTP address |
+| `NIGRANI_CLICKHOUSE_USER` / `_PASSWORD` | `nigrani` / `nigrani-local` | ClickHouse login |
+| `NIGRANI_OUT` | `data/out` | file sink folder; refused rows go to `data/dead-letter/` |
 
 ## 7. Code map
 
@@ -151,15 +166,20 @@ let `send_logs.py` retry, and run step 3. Delete `data/out/` before a fresh run.
 | `LogValidator.java` | checks a line, masks it, fills server fields, puts columns in table order |
 | `PiiMasker.java` | finds and masks personal data (port of `dashboard/consent_service/pii_engine.py`) |
 | `Writer.java` | Kafka → sink in batches; commits offsets only after the sink stored them |
-| `Sink.java`, `FileSink.java` | where rows go; the file sink skips ids it already holds |
+| `Sink.java` | where rows go |
+| `ClickHouseSink.java` | batch insert into ClickHouse, skips ids already stored, sets refused rows aside |
+| `FileSink.java` | local NDJSON files (no Docker needed) |
+| `clickhouse-schema.sql` | the ClickHouse table (created on start) |
 | `Topics.java` | creates the topic with its 7-day / 1 GB limit |
 | `Check.java` | the `check` dry run |
 
-Tests: `mvn test` (30 tests: masking, mapping, validation, keys, file sink, writer retries, ingest).
+Tests: `mvn test` (30 tests: masking, mapping, validation, keys, file sink, writer retries, ingest), and with
+ClickHouse running `NIGRANI_TEST_CLICKHOUSE=1 mvn test` (2 more against the real ClickHouse).
 
 ## Not done yet
 
-- **Supabase sink:** bulk insert into `guardrail.activity_logs` so the dashboard shows these logs.
+- **Dashboard reads ClickHouse:** Log Telemetry, Breach and Anomaly still read Supabase.
+- **Archive:** logs older than 90 days exported to compressed files (S3 later).
 - **`database_logs`:** database events (`kind: "db"`) are not accepted yet.
 - **Load test** (2,000 lines/s for 10 min), a `/metrics` endpoint, and Fluent Bit / OpenTelemetry examples.
 - **Production Kafka:** more than one broker, TLS and authentication, before it holds real clients' logs.

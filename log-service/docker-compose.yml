@@ -1,8 +1,9 @@
-# Kafka (one node, KRaft mode: no ZooKeeper) and Kafka UI, for running the log service on a laptop.
-#   docker compose up -d        start          http://localhost:8080 = Kafka UI
+# Kafka (one node, KRaft mode: no ZooKeeper), Kafka UI and ClickHouse, for running the log service on a laptop.
+# Every port listens on this computer only (127.0.0.1), never on the network.
+#   docker compose up -d        start          http://localhost:8080 = Kafka UI, http://localhost:8123/play = ClickHouse
 #   docker compose down         stop (keeps the data)
 #   docker compose down -v      stop and delete all queued logs
-# Memory: about 0.6 GB for Kafka and 0.3 GB for Kafka UI.
+# Memory: about 0.6 GB for Kafka, 0.3 GB for Kafka UI, up to 1 GB for ClickHouse (give Docker 4 GB).
 name: nigrani-logs
 
 services:
@@ -10,7 +11,7 @@ services:
     image: apache/kafka:3.9.0
     container_name: nigrani-kafka
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -43,7 +44,7 @@ services:
     image: provectuslabs/kafka-ui:v0.7.2
     container_name: nigrani-kafka-ui
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: nigrani-local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
@@ -53,5 +54,33 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: nigrani-clickhouse
+    ports:
+      - "127.0.0.1:8123:8123"                    # HTTP: inserts from the writer, queries, /play
+    environment:
+      CLICKHOUSE_DB: nigrani
+      CLICKHOUSE_USER: nigrani
+      CLICKHOUSE_PASSWORD: nigrani-local         # for this laptop only; use a real secret anywhere else
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
+      - ./clickhouse/low-memory-users.xml:/etc/clickhouse-server/users.d/low-memory-users.xml:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "nigrani", "--password", "nigrani-local", "-q", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
 volumes:
   kafka-data:
+  clickhouse-data:

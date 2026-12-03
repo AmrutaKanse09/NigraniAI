@@ -22,13 +22,35 @@ PHONE = re.compile(r"(?<![\w+])(?:\+91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?!\d)")
 
 
 def when(s):
-    return datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00").replace(" ", "T"))
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)     # ClickHouse prints UTC without a zone
+
+
+def read_clickhouse(url, client):
+    """All rows of one client, without FINAL, so a duplicate stored by mistake would be counted."""
+    import os
+    import urllib.parse
+    import urllib.request
+    cols = ", ".join(["id", "logged_at", "message", "details", "pii_masked"] + COMPARE)
+    q = (f"SELECT {cols} FROM nigrani.activity_logs WHERE client_id = {{c:String}} "
+         "FORMAT JSONEachRow SETTINGS output_format_json_quote_64bit_integers = 0")
+    req = urllib.request.Request(f"{url}/?param_c={urllib.parse.quote(client)}", data=q.encode(), headers={
+        "X-ClickHouse-User": os.environ.get("NIGRANI_CLICKHOUSE_USER", "nigrani"),
+        "X-ClickHouse-Key": os.environ.get("NIGRANI_CLICKHOUSE_PASSWORD", "nigrani-local")})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        rows = [json.loads(l) for l in r.read().decode("utf-8").splitlines() if l.strip()]
+    for r in rows:
+        r["details"] = json.loads(r["details"]) if r.get("details") else {}
+        r.pop("client_id", None)
+    return rows
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--original", default="data/shopsmart-original.ndjson")
     ap.add_argument("--out", default="data/out/shopsmart")
+    ap.add_argument("--clickhouse", metavar="CLIENT_ID", help="read the rows from ClickHouse (this client) instead of --out files")
+    ap.add_argument("--clickhouse-url", default="http://localhost:8123")
     args = ap.parse_args()
 
     originals = {}
@@ -37,7 +59,10 @@ def main():
             r = json.loads(line)
             originals[r["id"]] = r
     out, broken = [], 0
-    for p in sorted(pathlib.Path(args.out).glob("activity-*.ndjson")):
+    if args.clickhouse:
+        out = read_clickhouse(args.clickhouse_url, args.clickhouse)
+        args.out = f"ClickHouse nigrani.activity_logs, client {args.clickhouse}"
+    for p in [] if args.clickhouse else sorted(pathlib.Path(args.out).glob("activity-*.ndjson")):
         for line in p.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue

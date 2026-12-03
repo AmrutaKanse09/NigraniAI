@@ -38,7 +38,7 @@ public final class Main {
             case "all" -> {
                 Writer w = runWriter(cfg, false);
                 runReceiver(cfg);
-                LOG.info("writer running alongside (output in {})", cfg.outDir().toAbsolutePath());
+                LOG.info("writer running alongside the receiver");
                 Runtime.getRuntime().addShutdownHook(new Thread(w::stop));
             }
             default -> {
@@ -78,7 +78,10 @@ public final class Main {
         p.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 3_000);
         p.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
         p.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
-        FileSink sink = new FileSink(cfg.outDir());
+        Sink sink = cfg.sink().equals("file")
+                ? new FileSink(cfg.outDir())
+                : new ClickHouseSink(cfg.clickhouseUrl(), cfg.clickhouseUser(), cfg.clickhousePassword(),
+                        cfg.outDir().resolveSibling("dead-letter")).ensureSchema();
         Writer w = new Writer(new KafkaConsumer<>(p), cfg.topic(), sink);
         Thread t = new Thread(() -> {
             try {
@@ -91,7 +94,7 @@ public final class Main {
                 }
             }
         }, "writer");
-        LOG.info("writer reading {} → {}", cfg.topic(), cfg.outDir().toAbsolutePath());
+        LOG.info("writer reading {} → {}", cfg.topic(), cfg.sink().equals("file") ? cfg.outDir().toAbsolutePath() : cfg.clickhouseUrl() + " " + ClickHouseSink.TABLE);
         if (block) {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 w.stop();
