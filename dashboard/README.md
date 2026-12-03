@@ -949,6 +949,8 @@ Common errors: 401 not signed in · 403 access denied · 409 stale edit · 429 u
 | `SUPABASE_DB_SCHEMA` | yes | `guardrail` |
 | `SUPABASE_DB_PASSWORD` | no | unused (left blank) |
 | `SHOP_SUPABASE_URL`, `SHOP_SUPABASE_SERVICE_KEY` | yes | the client's shop database, read-only |
+| `LOG_STORE` | no (`supabase`) | where application logs are read from: `supabase` or `clickhouse` (see §11) |
+| `CLICKHOUSE_URL`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` | with `LOG_STORE=clickhouse` | the ClickHouse filled by `log-service/` (default `http://localhost:8123`, `nigrani`) |
 | `CENTRAL_URL`, `CENTRAL_ANON_KEY`, `CENTRAL_CLIENT_KEY` | optional central reporting | where this copy sends its health summary, and its key |
 | `CENTRAL_REPORT_MINUTES` | no (15) | how often this copy reports to the provider |
 | `CONSENT_PORT`, `CONSENT_ALLOWED_ORIGINS` | no | `8091` · browser origins (default `http://localhost:8090`) |
@@ -1003,6 +1005,30 @@ Everything the system stores is JSON in `consent_service/data/` (created on firs
 | `.ledger.lock` | file lock for ledger writes |
 
 The ML model, scan results and log windows live only in memory and are rebuilt after a restart.
+
+### Where the logs are read from
+
+Application logs (`activity_logs`) are read from one of two places, chosen by `LOG_STORE` in `.env`:
+
+| `LOG_STORE` | Logs come from | Use |
+|---|---|---|
+| `supabase` (default) | `guardrail.activity_logs` in the NigraniAI Supabase project | small clients, development |
+| `clickhouse` | `nigrani.activity_logs` in ClickHouse, filled by the Java log service through Kafka (`log-service/`) | scale: billions of lines, stored ~17x smaller |
+
+With `clickhouse`, every log read goes there: the service's own reads (breach scan, anomaly model, PII log
+scan, data map, evidence) and the pages' reads (Log Telemetry, Dashboard charts, Anomaly, Breach evidence),
+which then go through `GET`/`HEAD /api/logs/activity_logs`. That route accepts the same PostgREST queries the
+pages already send and answers them from ClickHouse (`consent_service/log_store.py`), only for this copy's
+`CLIENT_ID`, with every value passed as a query parameter. Switching back to `supabase` is a restart.
+
+What stays in Supabase: sign-in, `database_logs`, and the flags Supabase computes on its own copy of the logs
+(`compliance_alerts`, `rule_*` views). Logs imported from Supabase keep their ids, so those flags still show;
+lines that arrive only through the log service don't get them yet.
+
+To move a client's history: `python log-service/tools/import_supabase.py --env dashboard/.env --client <id>`
+(read-only on Supabase; `--follow` keeps copying new rows until the client's apps send to the log service).
+Checked on ShopSmart (44,935 lines): every page query, breach detector and the anomaly model's input gave the
+same result from both stores; the breach scan ran in 2.2 s instead of 7.3 s.
 
 ---
 

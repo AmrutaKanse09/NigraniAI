@@ -21,8 +21,8 @@ line (`acks=all`, idempotent producer). The writer tells Kafka a batch is done o
 disk. After a crash it re-reads the unfinished batch and skips ids ClickHouse already holds. If ClickHouse is
 down, logs wait in Kafka and the writer retries until it is back.
 
-The dashboard still reads logs from Supabase; switching it to ClickHouse is the next step. For machines without
-Docker, `NIGRANI_SINK=file` writes local NDJSON files instead of ClickHouse.
+The dashboard reads these logs when its `.env` has `LOG_STORE=clickhouse` (see `dashboard/README.md` §11). For
+machines without Docker, `NIGRANI_SINK=file` writes local NDJSON files instead of ClickHouse.
 
 ## 1. What you need
 
@@ -33,9 +33,10 @@ Docker, `NIGRANI_SINK=file` writes local NDJSON files instead of ClickHouse.
 | Docker Desktop | any recent, **running** | `docker info` |
 | Python | 3.10+ (only for the test tools) | `python3 --version` (Windows: `py --version`) |
 
-Give Docker Desktop **4 GB** of memory (Settings → Resources). While running: Kafka about 0.6 GB, Kafka UI
-0.3 GB, ClickHouse up to 1 GB (capped; `clickhouse/low-memory*.xml` tune it for small machines), the log
-service 0.3 GB. On disk, about 4-5 GB including Docker itself.
+Give Docker Desktop **4 GB** of memory (Settings → Resources). While running: Kafka about 0.5 GB, Kafka UI
+0.2 GB, ClickHouse 0.3-1.5 GB (capped at 2 GB; `clickhouse/low-memory*.xml` trim its caches and threads for
+small machines; it refuses work below about 1 GB), the log service 0.3 GB. On disk, about 4-5 GB including
+Docker itself.
 
 ## 2. Run it
 
@@ -141,7 +142,18 @@ Tested this way: 2,000 ShopSmart lines with made-up personal data in 100; 20,000
 
 `data/` is git-ignored: the samples can hold the test shop's personal data.
 
-## 6. Settings (environment variables, all optional)
+## 6. Move a client's existing logs from Supabase
+
+```bash
+python3 tools/import_supabase.py --env ../dashboard/.env --client shopsmart            # once
+python3 tools/import_supabase.py --env ../dashboard/.env --client shopsmart --follow   # and keep copying
+```
+
+Reads `guardrail.activity_logs` (never writes to Supabase) and copies it into ClickHouse with the same ids,
+skipping rows already there; progress is kept in `data/import-<client>.json`. ShopSmart's 44,935 lines took
+52 seconds. `--follow` bridges the time until the client's apps send to `/ingest` themselves.
+
+## 7. Settings (environment variables, all optional)
 
 | Variable | Default | |
 |---|---|---|
@@ -155,7 +167,7 @@ Tested this way: 2,000 ShopSmart lines with made-up personal data in 100; 20,000
 | `NIGRANI_CLICKHOUSE_USER` / `_PASSWORD` | `nigrani` / `nigrani-local` | ClickHouse login |
 | `NIGRANI_OUT` | `data/out` | file sink folder; refused rows go to `data/dead-letter/` |
 
-## 7. Code map
+## 8. Code map
 
 | File | Does |
 |---|---|
@@ -178,7 +190,6 @@ ClickHouse running `NIGRANI_TEST_CLICKHOUSE=1 mvn test` (2 more against the real
 
 ## Not done yet
 
-- **Dashboard reads ClickHouse:** Log Telemetry, Breach and Anomaly still read Supabase.
 - **Archive:** logs older than 90 days exported to compressed files (S3 later).
 - **`database_logs`:** database events (`kind: "db"`) are not accepted yet.
 - **Load test** (2,000 lines/s for 10 min), a `/metrics` endpoint, and Fluent Bit / OpenTelemetry examples.

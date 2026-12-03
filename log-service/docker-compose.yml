@@ -3,7 +3,7 @@
 #   docker compose up -d        start          http://localhost:8080 = Kafka UI, http://localhost:8123/play = ClickHouse
 #   docker compose down         stop (keeps the data)
 #   docker compose down -v      stop and delete all queued logs
-# Memory: about 0.6 GB for Kafka, 0.3 GB for Kafka UI, up to 1 GB for ClickHouse (give Docker 4 GB).
+# Memory: about 0.6 GB for Kafka, 0.3 GB for Kafka UI, 0.7-1.5 GB for ClickHouse (give Docker 4 GB).
 name: nigrani-logs
 
 services:
@@ -72,7 +72,7 @@ services:
       nofile:
         soft: 262144
         hard: 262144
-    mem_limit: 1g
+    mem_limit: 2g                                # idles at ~650 MB; queries and merges need headroom
     healthcheck:
       test: ["CMD", "clickhouse-client", "--user", "nigrani", "--password", "nigrani-local", "-q", "SELECT 1"]
       interval: 10s
