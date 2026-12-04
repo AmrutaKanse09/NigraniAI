@@ -63,6 +63,7 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 import dpdp_baseline
+import log_store
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -609,7 +610,11 @@ def lookup_customers(q):
 
 # ---------------------------------------------------------------- breach detection (NigraniAI logs, caller's token)
 def gr_get(table, params, token):
-    """Read NigraniAI with the signed-in user's own JWT, so its RLS policies apply."""
+    """Read NigraniAI with the signed-in user's own JWT, so its RLS policies apply.
+    With LOG_STORE=clickhouse, activity_logs comes from ClickHouse instead (log_store.py); callers have
+    already passed the route's access check."""
+    if table == "activity_logs" and log_store.enabled():
+        return log_store.select(list(params), CLIENT_ID)[0]
     url = f"{AUTH_URL}/rest/v1/{urllib.parse.quote(table)}?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"apikey": AUTH_ANON, "Authorization": f"Bearer {token}", "Accept-Profile": GR_SCHEMA})
     for attempt in range(3):
@@ -2289,6 +2294,7 @@ def system_status():
     return {"client": {"name": CLIENT_NAME, "id": CLIENT_ID},
             "service": {"started_at": _started_at, "uptime_s": int(time.time() - _started_epoch), "port": PORT, "allowed_origins": sorted(ORIGINS)},
             "guardrail": {"url": AUTH_URL, "schema": GR_SCHEMA, "user_admin": bool(GR_SERVICE_KEY)},
+            "log_store": log_store.status(),
             "shop": {"url": SHOP_URL, "configured": bool(SHOP_URL and SHOP_KEY), "tables": len(_schema_cache["value"] or {}) or None},
             "ai": {"configured": bool(AI_KEY), "provider": "Groq" if "groq" in AI_BASE else "xAI", "model": ai_model() if AI_KEY else None, "context_chars": AI_CTX_CHARS},
             "stores": stores, "incidents": len(reg["incidents"]), "triaged_signals": len(reg["triage"]),
@@ -4638,6 +4644,7 @@ ROUTE_ACTIONS = [
     ("GET", r"/api/evidence", ("readiness:VerifyIntegrity", "readiness:Read")),
     ("GET", r"/api/datamap", ("datamap:Read", "readiness:Read")),
     ("GET", r"/api/pii", ("datamap:Read", "telemetry:ReadLogs", "readiness:Read")),
+    ("GET|HEAD", r"/api/logs/activity_logs", ("telemetry:ReadLogs", "dashboard:View", "breach:ReadSignals")),
     ("POST", r"/api/pii/scan", "datamap:Scan"),
     ("POST", r"/api/pii/logs", ("telemetry:ReadLogs", "datamap:Read")),
     ("PUT", r"/api/pii/feedback", "datamap:Edit"),
@@ -4692,8 +4699,9 @@ class Handler(BaseHTTPRequestHandler):
         if origin in ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
-            self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, apikey, Prefer, Accept-Profile")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, PUT, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Expose-Headers", "Content-Range")
 
     def send(self, code, body):
         data = json.dumps(body).encode()
@@ -4746,12 +4754,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path)
         if path.path == "/api/health":
-            return self.send(200, {"ok": True, "shop_configured": bool(SHOP_URL and SHOP_KEY)})
+            return self.send(200, {"ok": True, "shop_configured": bool(SHOP_URL and SHOP_KEY), "log_store": log_store.settings()["store"]})
         if path.path == "/api/billing":
             return self.billing("GET", path.path)
         user = self.guard()
         if not user:
             return
+        if path.path == "/api/logs/activity_logs":
+            return self.logs(path.query)
         try:
             if path.path == "/api/readiness":
                 return self.send(200, {"history": read_readiness()[-20:]})
@@ -4863,6 +4873,46 @@ class Handler(BaseHTTPRequestHandler):
 
     def token(self):
         return (self.headers.get("Authorization") or "")[7:]
+
+    def do_HEAD(self):
+        """Only for counting logs (Prefer: count=exact), as Log Telemetry does against Supabase."""
+        path = urllib.parse.urlparse(self.path)
+        if path.path != "/api/logs/activity_logs":
+            self.send_response(404)
+            self.cors()
+            self.end_headers()
+            return
+        if self.guard():
+            self.logs(path.query, head=True)
+
+    def logs(self, query, head=False):
+        """activity_logs in PostgREST syntax, answered from ClickHouse (log_store.py). Only with LOG_STORE=clickhouse:
+        otherwise the pages read Supabase directly and this route is not used."""
+        if not log_store.enabled():
+            return self.send(409, {"error": "Logs are read from Supabase (LOG_STORE is not clickhouse)."})
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        if head:
+            pairs.append(("limit", "0"))           # only the count is wanted
+        want_count = "count=exact" in (self.headers.get("Prefer") or "")
+        try:
+            rows, total = log_store.select(pairs, CLIENT_ID, count=want_count or head)
+        except log_store.QueryError as e:
+            return self.send(400, {"message": str(e)})
+        except Exception as e:
+            sys.stderr.write(f"[consent] log store read failed: {e}\n")
+            return self.send(502, {"message": "The log store (ClickHouse) is not answering."})
+        offset = int(dict(pairs).get("offset") or 0)
+        data = b"" if head else json.dumps(rows, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.cors()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        if want_count or head:
+            self.send_header("Content-Range", log_store.content_range(rows, total, offset))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
 
     def do_PUT(self):
         p = urllib.parse.urlparse(self.path).path
