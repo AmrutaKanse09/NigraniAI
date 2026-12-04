@@ -121,7 +121,8 @@ def test_db(body):
 
 
 # ---------------------------------------------------------------- discovery (names only, never values)
-def discover(body, data_dir: Path):
+def discover(body, data_dir: Path, templates_root: Path | None = None):
+    """body: the connection settings, plus "template" (the chosen template id) to check its reference setup."""
     c = _connect(body)
     try:
         schema = c.schema()
@@ -129,15 +130,41 @@ def discover(body, data_dir: Path):
     finally:
         c.close()
     out = describe_schema(schema, fks)
+    tid = str((body or {}).get("template") or "")
+    if templates_root and client_config.CLIENT_ID.match(tid) and (templates_root / tid / "template.json").is_file():
+        ref = load_reference(templates_root / tid)
+        if ref:
+            missing = reference_missing(ref, out)
+            out["reference"] = {"name": ref["name"], "match": not missing, "missing": missing[:10],
+                                **({"entity_map": ref["entity_map"], "consent": ref["consent"], "log_mapping": ref["log_mapping"]} if not missing else {})}
     d = data_dir / "setup"
     d.mkdir(parents=True, exist_ok=True)
     (d / "discover.json").write_text(json.dumps({"at": now_iso(), **out}, indent=1), encoding="utf-8")
     return out
 
 
+def infer_links(schema: dict, fks: list) -> list:
+    """Links a database didn't declare as foreign keys, from column names: customer_id -> customers.id,
+    auth_user_id -> auth_users.id. Many real databases (ShopSmart's among them) declare few or none."""
+    known = {(f["table"], f["column"]) for f in fks}
+    out = []
+    for t in sorted(schema):
+        for col in (c["name"] for c in schema[t]):
+            if not col.endswith("_id") or col == "id" or (t, col) in known:
+                continue
+            base = col[:-3]
+            for cand in (base + "s", base + "es", base[:-1] + "ies" if base.endswith("y") else None, base):
+                if cand and cand != t and cand in schema and any(c["name"] == "id" for c in schema[cand]):
+                    out.append({"table": t, "column": col, "ref_table": cand, "ref_column": "id", "inferred": True})
+                    break
+    return out
+
+
 def describe_schema(schema: dict, fks: list) -> dict:
-    """Tables, personal columns (by column name, pii_engine's hints), foreign keys and the likely
-    data-principal tables: the personal tables that most other personal tables point at."""
+    """Tables, personal columns (by column name, pii_engine's hints), links (declared foreign keys plus
+    links inferred from column names) and the likely data-principal tables: the personal tables that most
+    other tables point at."""
+    fks = list(fks) + infer_links(schema, fks)
     personal, tables = [], []
     consent_rx = re.compile(r"consent|opt_?in|notice_version|terms", re.I)
     erasure_rx = re.compile(r"deletion_requested|erase|deleted_at|anonymi", re.I)
@@ -175,6 +202,107 @@ def describe_schema(schema: dict, fks: list) -> dict:
             "principal_candidates": [{"table": t, "reason": why} for _, t, why in cands[:5]]}
 
 
+# ---------------------------------------------------------------- a template's reference setup
+# A template may carry the full setup of its reference database (templates/<id>/template.json "reference":
+# its entity map, plus the template's default_*.json rule sets). The e-commerce template's reference is the
+# ShopSmart demo shop. When a client's database has every table and column that setup uses, the wizard
+# offers it, and if the admin keeps it, activation writes exactly those rule sets.
+def load_reference(tdir: Path) -> dict | None:
+    tpl = json.loads((tdir / "template.json").read_text(encoding="utf-8"))
+    ref = tpl.get("reference")
+    files = {k: tdir / f"default_{k}.json" for k in ("policy", "retention", "breach", "datamap")}
+    if not ref or not all(f.is_file() for f in files.values()) or not (tdir / ref["entity_map"]).is_file():
+        return None
+    em = json.loads((tdir / ref["entity_map"]).read_text(encoding="utf-8"))
+    docs = {k: json.loads(f.read_text(encoding="utf-8")) for k, f in files.items()}
+    fm = docs["policy"].get("field_map") or {}
+    lm = json.loads((tdir / ref["log_mapping"]).read_text(encoding="utf-8")) if ref.get("log_mapping") and (tdir / ref["log_mapping"]).is_file() else None
+    return {"name": ref.get("name") or tpl["name"], "client_name": ref.get("client_name") or "", "entity_map": em, "log_mapping": lm,
+            "consent": {k: fm[k] for k in ("notice_version", "consented_at") if fm.get(k)}, "docs": docs}
+
+
+def reference_needs(ref: dict) -> set:
+    """Every (table, column) the reference setup reads in the client's database."""
+    em, pol, ret = ref["entity_map"], ref["docs"]["policy"], ref["docs"]["retention"]
+    p = em["principal"]
+    need = {(p["table"], p.get(k)) for k in ("id", "name", "email", "phone", "created_at")}
+    if p.get("auth_link"):
+        al = p["auth_link"]
+        need |= {(p["table"], al["column"]), (al["table"], al["id"])}
+    need |= {(p["table"], v) for v in (em.get("erasure") or {}).values() if v and v != (em.get("erasure") or {}).get("anonymised_name")}
+    for x in list(em.get("linked") or []) + [em.get("sessions")] + list(em.get("activity_signals") or []):
+        if x:
+            need |= {(x["table"], x.get(k)) for k in ("via", "via_auth", "time", "revoked", "expires_at", "created_at")}
+    need |= {(pol["principal"]["table"], pol["principal"]["id_column"])} | {(p["table"], v) for v in (pol.get("field_map") or {}).values()}
+    for a in pol.get("activities") or []:
+        need |= {(a["table"], a.get(k)) for k in ("principal_column", "time_column", "type_column")}
+        pv = a.get("principal_via") or {}
+        if pv:
+            need |= {(a["table"], pv.get("column")), (pv.get("table"), pv.get("key")), (pv.get("table"), pv.get("principal_column"))}
+    for r in ret.get("rules") or []:
+        if r.get("source", "shop") == "shop" and r.get("table"):
+            need |= {(r["table"], r.get("clock_column")), (r["table"], r.get("filter_column"))}
+    need |= {(p["table"], ret.get("marketing_column"))}
+    return {(t, c) for t, c in need if t}
+
+
+def reference_missing(ref: dict, discovered: dict) -> list[str]:
+    cols = {t["name"]: {c["name"] for c in t["columns"]} for t in discovered.get("tables", [])}
+    out = []
+    for t, c in sorted(reference_needs(ref), key=lambda x: (x[0], x[1] or "")):
+        if t not in cols:
+            out.append(f"table {t}")
+        elif c and c not in cols[t]:
+            out.append(f"column {t}.{c}")
+    return list(dict.fromkeys(out))
+
+
+def _same_entity_map(a: dict, b: dict) -> bool:
+    def norm(em):
+        em = copy.deepcopy(em or {})
+        em.pop("config_version", None)
+        er = em.get("erasure") or {}
+        if er.get("anonymised_name"):
+            er["anonymised_name"] = er["anonymised_name"].strip().lower()
+        em["erasure"] = {k: v for k, v in er.items() if v}
+        p = {k: v for k, v in (em.get("principal") or {}).items() if v}
+        if p.get("auth_link"):
+            p["auth_link"] = {k: v for k, v in p["auth_link"].items() if v}
+        em["principal"] = p
+        em["linked"] = sorted(({k: v for k, v in x.items() if v} for x in em.get("linked") or []), key=lambda x: x["table"])
+        em["sessions"] = {k: v for k, v in (em.get("sessions") or {}).items() if v} or None
+        em["activity_signals"] = sorted(({k: v for k, v in x.items() if v} for x in em.get("activity_signals") or []), key=lambda x: x["table"])
+        return em
+    return norm(a) == norm(b)
+
+
+def _same_rules(draft_list, template_list, keys) -> bool:
+    if not draft_list:
+        return True
+    pick = lambda xs: [{k: x.get(k) for k in keys} for x in xs]
+    return pick(draft_list) == pick(template_list)
+
+
+def starting_rules(draft: dict, template: dict, tdir: Path, discovered: dict | None, core: dict):
+    """(rule sets, "reference" | "template"). The reference setup's rule sets when the database matches it
+    and the admin kept its answers and the template's purposes and retention; otherwise built from the template."""
+    ref = load_reference(tdir) if tdir else None
+    if ref and discovered and not reference_missing(ref, discovered) \
+            and _same_entity_map(draft["entity_map"], ref["entity_map"]) \
+            and all((draft.get("consent") or {}).get(k) == v for k, v in ref["consent"].items()) \
+            and _same_rules((draft.get("policy") or {}).get("purposes"), template["purposes"], ("id", "name", "legal_basis", "consent_type")) \
+            and _same_rules((draft.get("retention") or {}).get("rules"), template["retention"], ("id", "type", "keep", "action")):
+        docs = copy.deepcopy(ref["docs"])
+        old, new = ref["client_name"], draft["client"]["name"]
+        if old and new and old != new:            # the reference shop's name -> this client's, in titles only
+            for doc in docs.values():
+                for k in ("name", "organisation"):
+                    if isinstance(doc.get(k), str):
+                        doc[k] = doc[k].replace(old, new)
+        return docs, "reference"
+    return build_rule_sets(draft, template, discovered, core), "template"
+
+
 # ---------------------------------------------------------------- the draft
 def _drop_secrets(x):
     if isinstance(x, dict):
@@ -189,8 +317,12 @@ def normalise_draft(body: dict) -> dict:
     wizard's own field names accepted too. Connection secrets are removed."""
     if not isinstance(body, dict):
         raise SetupError("the draft must be a JSON object")
-    body = _drop_secrets(copy.deepcopy(body))
-    c = body.get("client") or {}
+    body = copy.deepcopy(body)
+    # Connection settings only ever arrive with the client (db_fields, url, key ...) or at the top level;
+    # log field names such as "url.path" are data, not secrets.
+    body = {k: v for k, v in body.items() if not SECRET_KEYS.search(str(k))}
+    body["client"] = _drop_secrets(body.get("client") or {})
+    c = body["client"]
     label = c.get("principal_label") or {"singular": c.get("singular"), "plural": c.get("plural")}
     name = str(c.get("name") or "").strip()
     client = {
@@ -216,11 +348,13 @@ def normalise_draft(body: dict) -> dict:
     em["erasure"] = {k: v for k, v in em["erasure"].items() if v}
     lm = copy.deepcopy(body.get("log_mapping") or {})
     lm.pop("source", None)
+    extra = {k: v for k, v in lm.items() if k in ("_about", "value_map", "timezone")}   # understood by the log service
     return {"step": body.get("step") if isinstance(body.get("step"), int) else 0,
             "client": client, "entity_map": em, "consent": {**consent, **(body.get("consent") or {})},
             "policy": body.get("policy") or {}, "retention": body.get("retention") or {},
-            "log_mapping": {"fields": lm.get("fields") or {}, "defaults": lm.get("defaults") or {},
-                            "level_map": lm.get("level_map") or {}}}
+            "log_mapping": {**({"_about": extra.pop("_about")} if "_about" in extra else {}),
+                            "fields": lm.get("fields") or {}, "defaults": lm.get("defaults") or {},
+                            "level_map": lm.get("level_map") or {}, **extra}}
 
 
 def _files(draft: dict) -> dict:
@@ -415,3 +549,39 @@ def env_lines(draft: dict, target: Path, dashboard: Path) -> list[str]:
     lines += [f"{pre}SUPABASE_URL=<the project URL>", f"{pre}SUPABASE_SERVICE_KEY=<the read-only key>"] if kind == "supabase" \
         else [f"{pre}DB_URL=<the read-only connection URL you tested>"]
     return lines
+
+
+# ---------------------------------------------------------------- demo copies: activation writes the .env
+def env_updates(draft: dict, target: Path, dashboard: Path, settings: dict) -> dict:
+    """The .env settings for the activated client, from connector settings (connector_settings())."""
+    import os
+    pre = draft["client"]["database"]["env_prefix"]
+    out = {"NIGRANI_CLIENT_DIR": Path(os.path.relpath(target, dashboard)).as_posix(), f"{pre}DB_KIND": settings["DB_KIND"]}
+    if settings["DB_KIND"] == "supabase":
+        out.update({f"{pre}SUPABASE_URL": settings["SUPABASE_URL"], f"{pre}SUPABASE_SERVICE_KEY": settings["SUPABASE_SERVICE_KEY"]})
+    else:
+        out[f"{pre}DB_URL"] = settings["DB_URL"]
+    return out
+
+
+def write_env(env_file: Path, updates: dict) -> None:
+    """Set keys in a .env file: existing keys are replaced in place, new ones appended; other lines kept.
+    Only for demo copies (NIGRANI_SETUP_WRITES_ENV=1): real installs never store secrets this way."""
+    lines = env_file.read_text(encoding="utf-8-sig").splitlines() if env_file.exists() else []
+    todo = dict(updates)
+    out = []
+    for line in lines:
+        key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+        if key in todo:
+            out.append(f"{key}={todo.pop(key)}")
+        else:
+            out.append(line)
+    if todo:
+        out += ["", f"# ---- Written by the Setup wizard on {now_iso()[:10]}"] + [f"{k}={v}" for k, v in todo.items()]
+    tmp = env_file.with_name(env_file.name + ".tmp")
+    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    tmp.replace(env_file)

@@ -193,6 +193,9 @@ async function signedIn(s, silent = false) {
   await loadClient();
   // Profile, role and saved preferences (theme, start page, live updates).
   const start = Account.init();
+  // First run: no client is set up yet, so only the Setup wizard works (the server refuses everything else).
+  document.body.classList.toggle("setup-mode", !!CLIENT?.setup_required);
+  if (CLIENT?.setup_required) { show("setup", { replace: true }); firstShow = false; return; }
   const linked = location.hash.slice(1); // a refresh or a bookmarked #view opens that view
   let target = firstShow ? (TITLES[linked] && linked !== "account" ? linked : TITLES[start] ? start : currentView) : currentView;
   if (VIEW_ACTION[target] && ME && !can(VIEW_ACTION[target])) target = firstAllowed();
@@ -220,6 +223,7 @@ function billingBanner() {
 }
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function show(view, opts = {}) {
+  if (CLIENT?.setup_required && view !== "setup" && view !== "account") view = "setup";
   if (ME && VIEW_ACTION[view] && !can(VIEW_ACTION[view])) view = firstAllowed();
   currentView = view;
   document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));

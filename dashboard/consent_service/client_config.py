@@ -217,11 +217,26 @@ def load_client(directory: Path | str | None = None) -> dict:
     return {"dir": str(root), "client": client, "entity_map": entity_map, "log_mapping": log_mapping}
 
 
+def setup_placeholder() -> dict:
+    """The stand-in used while no client folder exists yet (first run: setup mode). Only the Setup wizard
+    works then; the e-commerce template's starting files keep the service's start-up code satisfied."""
+    return {"dir": str(client_dir()), "setup_required": True,
+            "client": {"config_version": VERSION, "client_id": "setup", "name": "", "industry": "", "template": "ecommerce",
+                       "description": "", "principal_label": {"singular": "Customer", "plural": "Customers"},
+                       "database": {"kind": "supabase", "env_prefix": "SHOP_"}, "logs": {"source": "guardrail_tables"}},
+            "entity_map": {"config_version": VERSION, "principal": {"table": "", "id": "id"}, "erasure": {}, "linked": [],
+                           "sessions": None, "activity_signals": []},
+            "log_mapping": {"config_version": VERSION, "fields": {}, "defaults": {}, "level_map": {}}}
+
+
 def public_profile(cfg: dict) -> dict:
     """What GET /api/client returns: safe for any signed-in user (no table names, no database settings)."""
     c = cfg["client"]
-    return {"name": c["name"], "industry": c["industry"], "template": c["template"],
-            "principal_label": dict(c["principal_label"])}
+    out = {"name": c["name"], "industry": c["industry"], "template": c["template"],
+           "principal_label": dict(c["principal_label"])}
+    if cfg.get("setup_required"):
+        out["setup_required"] = True
+    return out
 
 
 # ---------------------------------------------------------------- industry templates (templates/<id>/)

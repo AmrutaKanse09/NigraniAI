@@ -118,10 +118,16 @@ def now_iso():
 # what its users are called) and where its data is come from its client folder (NIGRANI_CLIENT_DIR,
 # see client_config.py); secrets stay in .env. CLIENT_NAME / CLIENT_ID in .env still work, but the
 # client folder wins.
+# First run: when the client folder doesn't exist yet, the service starts in setup mode. Only sign-in and the
+# Setup wizard work (root user); activating a client writes the folder, and the next start runs normally.
+SETUP_MODE = False
 try:
     CLIENT_CFG = client_config.load_client()
 except client_config.ConfigError as _e:
-    sys.exit(f"[consent] cannot start: {_e}")
+    if client_config.client_dir().exists():
+        sys.exit(f"[consent] cannot start: {_e}")
+    SETUP_MODE = True
+    CLIENT_CFG = client_config.setup_placeholder()
 CLIENT = CLIENT_CFG["client"]
 ENTITY_MAP = CLIENT_CFG["entity_map"]
 CLIENT_NAME = CLIENT["name"]
@@ -133,7 +139,7 @@ if _missing:
     sys.exit(f"[consent] cannot start: no starting {', '.join(_missing)} rules: expected default_<name>.json in "
              f"{CLIENT_CFG['dir']} or {client_config.templates_dir(CLIENT_CFG) / CLIENT['template']}")
 DEFAULT_POLICY, DEFAULT_RETENTION, DEFAULT_BREACH, DEFAULT_DATAMAP = (_starting[n] for n in ("policy", "retention", "breach", "datamap"))
-for _k, _v in (("CLIENT_NAME", CLIENT_NAME), ("CLIENT_ID", CLIENT_ID)):
+for _k, _v in (("CLIENT_NAME", CLIENT_NAME), ("CLIENT_ID", CLIENT_ID)) if not SETUP_MODE else ():
     if os.getenv(_k) and os.getenv(_k).strip() != _v:
         print(f"[consent] warning: {_k}={os.getenv(_k).strip()!r} in .env differs from client.json ({_v!r}); "
               f"using client.json ({CLIENT_CFG['dir']})", file=sys.stderr)
@@ -4741,6 +4747,7 @@ def required_action(method, path):
     return "deny:unknown-route"
 
 
+SETUP_MODE_ROUTE = re.compile(r"/api/(me|client|dpdp-baseline|iam/catalog|setup/[\w-]+)")   # what works before a client is set up
 IAM_USER_ROUTE = re.compile(r"/api/iam/users/([0-9a-f-]{36})(/access)?")
 IAM_POLICY_ROUTE = re.compile(r"/api/iam/policies/(pol-\d+)(?:/restore/(\d+))?")
 IAM_GROUP_ROUTE = re.compile(r"/api/iam/groups/(grp-\d+)")
@@ -4781,27 +4788,28 @@ def setup_state():
 
 
 def setup_check(draft):
-    """(problems, baseline issues, rule sets) for a draft."""
+    """(problems, baseline issues, rule sets, "reference" | "template") for a draft."""
     tpls = setup_templates()
     tpl = next((t for t in tpls if t["id"] == draft["client"]["template"]), None)
     discovered = _setup_json("discover.json")
     problems = setup_api.check_draft(draft, tpls, discovered)
     if not tpl or problems:
-        return problems or ["choose an industry template"], [], None
+        return problems or ["choose an industry template"], [], None, None
     core = setup_core()
-    sets = setup_api.build_rule_sets(draft, tpl, discovered, core)
-    floor = setup_api.build_rule_sets({**draft, "policy": {}, "retention": {}}, tpl, discovered, core)
+    tdir = client_config.templates_dir(CLIENT_CFG) / tpl["id"]
+    sets, source = setup_api.starting_rules(draft, tpl, tdir, discovered, core)
+    floor = sets if source == "reference" else setup_api.build_rule_sets({**draft, "policy": {}, "retention": {}}, tpl, discovered, core)
     for kind, check in (("policy", validate_policy), ("retention", validate_retention), ("breach", validate_breach)):
         try:
             check(sets[kind])
         except ValueError as e:
             problems.append(f"{kind}: {e}")
-    return problems, setup_api.baseline_problems(sets, floor), sets
+    return problems, setup_api.baseline_problems(sets, floor), sets, source
 
 
 def setup_save_draft(body, user):
     draft = setup_api.normalise_draft(body)
-    problems, issues, _ = setup_check(draft)
+    problems, issues, _, source = setup_check(draft)
     with _setup_lock:
         SETUP_DIR.mkdir(parents=True, exist_ok=True)
         old = _setup_json("draft.json") or {}
@@ -4809,10 +4817,13 @@ def setup_save_draft(body, user):
             draft["activated"] = old["activated"]
         write_tracked(SETUP_DIR / "draft.json", json.dumps({**draft, "saved_at": now_iso(), "saved_by": user}, indent=1))
     audit(user, "setup.draft", f"step {draft['step']}, {draft['client']['name'] or 'unnamed'}")
-    return {"saved": True, "baseline": {"ok": not issues, "issues": issues}, "problems": problems}
+    return {"saved": True, "baseline": {"ok": not issues, "issues": issues}, "problems": problems, "rules_from": source}
 
 
-def setup_activate(user):
+SETUP_WRITES_ENV = os.getenv("NIGRANI_SETUP_WRITES_ENV", "").strip() == "1"     # demo copies only
+
+
+def setup_activate(user, body=None):
     with _setup_lock:
         d = _setup_json("draft.json")
         if not d:
@@ -4820,14 +4831,30 @@ def setup_activate(user):
         if d.get("activated"):
             raise setup_api.SetupError(f"already activated as clients/{Path(d['activated']['client_dir']).name}")
         draft = setup_api.normalise_draft(d)
-        problems, issues, sets = setup_check(draft)
+        problems, issues, sets, _ = setup_check(draft)
         if problems or issues:
             raise setup_api.SetupError("not activated: " + "; ".join((problems + issues)[:8]))
+        conn = (body or {}).get("connection") if SETUP_WRITES_ENV else None
+        settings = None
+        if conn:                                   # demo copy: check the connection again before storing it
+            settings = setup_api.connector_settings(conn)
+            r = setup_api.test_db(conn)
+            if not r.get("ok"):
+                raise setup_api.SetupError("not activated: the database connection failed: " + " ".join(r.get("problems") or []))
+            if r.get("read_only") is not True and not (body or {}).get("acknowledged_full_access"):
+                raise setup_api.SetupError("not activated: this database login can write; confirm on Connect database that NigraniAI only reads")
         target = setup_api.write_client(Path(CLIENT_CFG["dir"]).parent, draft, sets)
         d["activated"] = {"at": now_iso(), "by": user, "client_dir": str(target)}
         write_tracked(SETUP_DIR / "draft.json", json.dumps(d, indent=1))
-    audit(user, "setup.activate", f"wrote {target.name}")
+        if settings:
+            setup_api.write_env(ROOT.parent / ".env", setup_api.env_updates(draft, target, ROOT.parent, settings))
+    audit(user, "setup.activate", f"wrote {target.name}" + ("; connection saved to .env (demo copy), restarting" if settings else "")
+          + ("; full-access database key accepted by the admin" if (body or {}).get("acknowledged_full_access") else ""))
     rel = os.path.relpath(target, ROOT.parent)
+    if settings:                                   # start again as the new client (same process id, fresh state)
+        threading.Timer(1.5, lambda: os.execv(sys.executable, [sys.executable] + sys.argv)).start()
+        return {"activated": True, "client_dir": rel.replace(os.sep, "/"), "version": 1, "restarting": True,
+                "next": "The connection was saved in this copy's .env; the service is restarting as the new client."}
     return {"activated": True, "client_dir": rel.replace(os.sep, "/"), "version": 1,
             "env_lines": setup_api.env_lines(draft, target, ROOT.parent),
             "next": "Add these lines to the new client's dashboard/.env (with its read-only database settings), then start "
@@ -4903,11 +4930,11 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and p == "/api/setup/test-db":
                 return self.send(200, setup_api.test_db(self.body()))
             if method == "POST" and p == "/api/setup/discover":
-                return self.send(200, setup_api.discover(self.body(), DATA))
+                return self.send(200, setup_api.discover(self.body(), DATA, client_config.templates_dir(CLIENT_CFG)))
             if method == "PUT" and p == "/api/setup/draft":
                 return self.send(200, setup_save_draft(self.body(), user))
             if method == "POST" and p == "/api/setup/activate":
-                return self.send(200, setup_activate(user))
+                return self.send(200, setup_activate(user, self.body()))
             return self.send(404, {"error": "no such setup route"})
         except (setup_api.SetupError, client_config.ConfigError, json.JSONDecodeError) as e:
             return self.send(400, {"error": str(e)})
@@ -4919,8 +4946,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send(401, {"error": "Sign in to the dashboard first."})
             return None
         path = urllib.parse.urlparse(self.path).path
+        if SETUP_MODE and not SETUP_MODE_ROUTE.fullmatch(path):
+            self.send(409, {"error": "Finish the Setup wizard first: no client is set up yet.", "setup_required": True})
+            return None
         need = required_action(self.command, path)
-        if time.time() - _tick_at[0] > 30:     # close finished billing cycles, apply overdue limits
+        if time.time() - _tick_at[0] > 30 and not SETUP_MODE:     # close finished billing cycles, apply overdue limits
             _tick_at[0] = time.time()
             try:
                 billing_tick()
@@ -4942,7 +4972,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path)
         if path.path == "/api/health":
-            return self.send(200, {"ok": True, "shop_configured": bool(SHOP_URL and SHOP_KEY), "log_store": log_store.settings()["store"]})
+            return self.send(200, {"ok": True, "shop_configured": bool(SHOP_URL and SHOP_KEY), "log_store": log_store.settings()["store"],
+                                   "setup_required": SETUP_MODE})
         if path.path == "/api/billing":
             return self.billing("GET", path.path)
         if path.path.startswith("/api/setup/"):
@@ -4965,6 +4996,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, pii_view())
             if path.path == "/api/client":
                 return self.send(200, client_config.public_profile(CLIENT_CFG))
+            if path.path == "/api/me" and SETUP_MODE:
+                return self.send(200, {"email": user, "root": user == ROOT_EMAIL, "client": {"name": "", "id": ""},
+                                       "allowed": ["setup:Read", "setup:Write"] if user == ROOT_EMAIL else [],
+                                       "billing": None, "policies": [], "ai_left": 0, "usage_alerts": [], "setup_required": True})
             if path.path == "/api/me":
                 eff = effective(user)
                 return self.send(200, {"email": user, "root": user == ROOT_EMAIL, "allowed": [a for a, d in eff.items() if d == "allow"],
@@ -5457,10 +5492,18 @@ def main():
             return cli(sys.argv[1:])
         except ValueError as e:
             sys.exit(f"Error: {e}")
-    missing = [k for k, v in {"SHOP_SUPABASE_URL": SHOP_URL, "SHOP_SUPABASE_SERVICE_KEY": SHOP_KEY,
-                              "SUPABASE_URL": AUTH_URL, "GUARDRAIL_ANON_KEY": AUTH_ANON}.items() if not v]
+    needed = {"SUPABASE_URL": AUTH_URL, "GUARDRAIL_ANON_KEY": AUTH_ANON}
+    if not SETUP_MODE:
+        needed.update({"SHOP_SUPABASE_URL": SHOP_URL, "SHOP_SUPABASE_SERVICE_KEY": SHOP_KEY})
+    missing = [k for k, v in needed.items() if not v]
     if missing:
         sys.exit(f"Missing in .env: {', '.join(missing)}")
+    if SETUP_MODE:
+        print(f"[consent] no client folder at {CLIENT_CFG['dir']}: starting in SETUP MODE. Sign in as the root user "
+              f"({ROOT_EMAIL}) and open Setup; only sign-in and the wizard work until a client is activated.", flush=True)
+        print(f"[consent] listening on http://localhost:{PORT}  (allowed origins: {', '.join(sorted(ORIGINS))})", flush=True)
+        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        return
     read_doc("policy")
     read_doc("retention")
     read_doc("breach")

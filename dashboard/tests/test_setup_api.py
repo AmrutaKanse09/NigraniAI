@@ -145,6 +145,64 @@ class Drafting(unittest.TestCase):
             self.assertFalse(any("SECRET" in x for x in lines))
 
 
+class ReferenceSetup(unittest.TestCase):
+    """The e-commerce template's reference setup (the ShopSmart demo shop)."""
+
+    def setUp(self):
+        self.tdir = TEMPLATES / "ecommerce"
+        self.tpl = json.loads((self.tdir / "template.json").read_text(encoding="utf-8"))
+        self.ref = sa.load_reference(self.tdir)
+        tables = {}
+        for t, c in sa.reference_needs(self.ref):     # a database with exactly what the reference uses
+            tables.setdefault(t, set()).add(c or "id")
+        self.discovered = {"tables": [{"name": t, "columns": [{"name": c, "type": "text"} for c in sorted(cs | {"id"})]} for t, cs in tables.items()]}
+        self.draft = {"client": {"name": "ShopSmart", "client_id": "shopsmart", "template": "ecommerce",
+                                 "principal_label": {"singular": "Customer", "plural": "Customers"},
+                                 "database": {"kind": "supabase", "env_prefix": "SHOP_"}, "logs": {"source": "guardrail_tables"}},
+                      "entity_map": copy.deepcopy(self.ref["entity_map"]), "consent": dict(self.ref["consent"]),
+                      "policy": {"purposes": copy.deepcopy(self.tpl["purposes"])}, "retention": {"rules": copy.deepcopy(self.tpl["retention"])}}
+
+    def test_links_inferred_from_column_names(self):
+        schema = {"customers": [{"name": "id"}, {"name": "auth_user_id"}], "auth_users": [{"name": "id"}],
+                  "customer_orders": [{"name": "id"}, {"name": "customer_id"}, {"name": "order_id"}], "companies": [{"name": "id"}],
+                  "staff": [{"name": "id"}, {"name": "company_id"}]}
+        links = {(f["table"], f["column"]): f["ref_table"] for f in sa.infer_links(schema, [])}
+        self.assertEqual(links, {("customers", "auth_user_id"): "auth_users", ("customer_orders", "customer_id"): "customers",
+                                 ("staff", "company_id"): "companies"})
+        declared = [{"table": "customer_orders", "column": "customer_id", "ref_table": "customers", "ref_column": "id"}]
+        self.assertNotIn(("customer_orders", "customer_id"), {(f["table"], f["column"]) for f in sa.infer_links(schema, declared)})
+
+    def test_kept_answers_give_exactly_the_reference_rules(self):
+        self.assertEqual(sa.reference_missing(self.ref, self.discovered), [])
+        sets, src = sa.starting_rules(self.draft, self.tpl, self.tdir, self.discovered, CORE)
+        self.assertEqual(src, "reference")
+        for k in ("policy", "retention", "breach", "datamap"):
+            self.assertEqual(sets[k], json.loads((self.tdir / f"default_{k}.json").read_text(encoding="utf-8")), k)
+
+    def test_any_change_falls_back_to_the_template(self):
+        changed = copy.deepcopy(self.draft)
+        changed["entity_map"]["linked"][2]["on_erasure"] = "delete"
+        self.assertEqual(sa.starting_rules(changed, self.tpl, self.tdir, self.discovered, CORE)[1], "template")
+        changed = copy.deepcopy(self.draft)
+        changed["retention"]["rules"][1]["keep"] = {"n": 10, "unit": "years"}
+        self.assertEqual(sa.starting_rules(changed, self.tpl, self.tdir, self.discovered, CORE)[1], "template")
+        other = copy.deepcopy(self.draft)
+        other["client"]["name"] = "BookNook"
+        sets, src = sa.starting_rules(other, self.tpl, self.tdir, self.discovered, CORE)
+        self.assertEqual((src, sets["policy"]["name"]), ("reference", "BookNook consent & purpose policy"))
+
+    def test_a_different_database_is_not_the_reference(self):
+        smaller = {"tables": [t for t in self.discovered["tables"] if t["name"] != "customer_wishlist"]}
+        self.assertIn("table customer_wishlist", sa.reference_missing(self.ref, smaller))
+        self.assertEqual(sa.starting_rules(self.draft, self.tpl, self.tdir, smaller, CORE)[1], "template")
+
+    def test_log_field_names_are_not_mistaken_for_secrets(self):
+        d = sa.normalise_draft({"client": {"name": "X", "db_fields": {"DB_URL": "postgresql://u:SECRET@h/db"}},
+                                "log_mapping": {"fields": {"url.path": "route"}, "timezone": "UTC"}})
+        self.assertNotIn("SECRET", json.dumps(d))
+        self.assertEqual((d["log_mapping"]["fields"], d["log_mapping"]["timezone"]), ({"url.path": "route"}, "UTC"))
+
+
 @unittest.skipUnless(os.getenv("SETUP_TEST_DB") == "1", "set SETUP_TEST_DB=1 with test-apps/clinic running")
 class Live(unittest.TestCase):
     def test_against_the_clinic(self):
