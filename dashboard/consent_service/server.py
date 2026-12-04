@@ -70,13 +70,10 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 HISTORY = DATA / "history"
 POLICY_FILE = DATA / "policy.json"
-DEFAULT_POLICY = ROOT / "default_policy.json"
 RETENTION_FILE = DATA / "retention.json"
 RETENTION_HISTORY = DATA / "retention_history"
-DEFAULT_RETENTION = ROOT / "default_retention.json"
 BREACH_FILE = DATA / "breach.json"
 BREACH_HISTORY = DATA / "breach_history"
-DEFAULT_BREACH = ROOT / "default_breach.json"
 INCIDENTS_FILE = DATA / "incidents.json"
 
 
@@ -128,6 +125,13 @@ CLIENT = CLIENT_CFG["client"]
 ENTITY_MAP = CLIENT_CFG["entity_map"]
 CLIENT_NAME = CLIENT["name"]
 CLIENT_ID = CLIENT["client_id"]
+# Starting rule sets (and the DPDP floor, see baseline_of): the client folder's own copy, else its template's.
+_starting = {n: client_config.starting_file(CLIENT_CFG, f"default_{n}.json") for n in ("policy", "retention", "breach", "datamap")}
+_missing = [n for n, f in _starting.items() if f is None]
+if _missing:
+    sys.exit(f"[consent] cannot start: no starting {', '.join(_missing)} rules: expected default_<name>.json in "
+             f"{CLIENT_CFG['dir']} or {client_config.templates_dir(CLIENT_CFG) / CLIENT['template']}")
+DEFAULT_POLICY, DEFAULT_RETENTION, DEFAULT_BREACH, DEFAULT_DATAMAP = (_starting[n] for n in ("policy", "retention", "breach", "datamap"))
 for _k, _v in (("CLIENT_NAME", CLIENT_NAME), ("CLIENT_ID", CLIENT_ID)):
     if os.getenv(_k) and os.getenv(_k).strip() != _v:
         print(f"[consent] warning: {_k}={os.getenv(_k).strip()!r} in .env differs from client.json ({_v!r}); "
@@ -3181,7 +3185,6 @@ threading.Thread(target=_integrity_daily, daemon=True).start()
 # processors without a contract. Reads only: shop schema and row counts (service key), log rows (the
 # user's own token). No values are read or stored, only names and counts.
 DATAMAP_FILE = DATA / "datamap.json"
-DEFAULT_DATAMAP = ROOT / "default_datamap.json"
 DATAMAP_WINDOW_DAYS = 30
 DATAMAP_ROW_CAP = 100000
 _datamap_lock = threading.Lock()

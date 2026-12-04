@@ -570,7 +570,7 @@ call runs a full scan.
 Health score: 100 − 15/8/3/1 per critical/high/medium/low gap. It also feeds the Readiness score
 (**Data inventory**) and the AI assistant (Ask AI). Only names and counts are read or stored, never values.
 Results are kept in `data/datamap.json` (declarations, last scan, 30-scan history; chained in the
-evidence ledger); starting declarations come from `default_datamap.json`. Each scan is metered
+evidence ledger); starting declarations come from `default_datamap.json` (the client folder's, else its template's). Each scan is metered
 (`datamap.scans`, not billed) and audited.
 
 ShopSmart's first scan: 9 of 17 tables hold personal data (40 fields), 7 services, 14 personal flows,
@@ -954,9 +954,18 @@ Secrets never go in the folder: they stay in `.env` under the prefix named in `c
 `GET /api/client` gives any signed-in user `{name, industry, template, principal_label}` for the screens'
 wording. `/api/retention/erasure` also returns `labels` ({key: label}) for its checks and remaining counts.
 
+**Industry templates** (`templates/<id>/template.json`, checked against `templates/schema.json`): the
+purposes, table hints and retention rules a new client starts from. `ecommerce` also holds ShopSmart's
+starting rule sets (`default_policy.json`, `default_retention.json`, `default_breach.json`,
+`default_datamap.json`), which are also the legal floor for the DPDP locks. A client folder's own
+`default_*.json` (written when the client is activated) wins over its template's; the service won't start
+without them. Rules that cite an industry law are marked `needs_legal_review: true` until a lawyer confirms
+them. `NIGRANI_TEMPLATES_DIR` overrides where templates are read from (default: `templates/` next to
+`clients/`).
+
 `tests/golden_shopsmart.py` records what the service answers for ShopSmart (`tests/golden/`) and
 `--compare` shows any difference, so a change can prove it kept ShopSmart's results. `tests/test_client_config.py`
-checks the folder rules.
+checks the folder rules; `tests/test_templates.py` checks every template and that each client's holds exist in its template.
 
 ### `.env` (server only)
 
@@ -1123,7 +1132,7 @@ central project of the operator's choice. It is off unless the three `CENTRAL_*`
    shop database URLs and keys, `ROOT_EMAIL` for their admin, your `GROK_API_KEY` and Razorpay keys.
 3. **`frontend/config.js`:** their NigraniAI URL and anon key, and the service URL.
 4. **`provider.json`:** your seller details, their plan catalogue and prices, `initial_plan`.
-5. **Starting policies** (`consent_service/default_*.json`), adjusted to their data inventory:
+5. **Starting policies** (`default_*.json` in their client folder, else `templates/<template>/`), adjusted to their data inventory:
    - `default_policy.json`: purposes, processing sources, notices, consent fields, rules, inventory;
    - `default_retention.json`: retention rules for their tables and legal minimums;
    - `default_breach.json`: detectors, response clocks, notice contact, anomaly settings.
@@ -1204,10 +1213,7 @@ consent_service/
                               and register, anomaly model, AI proxy, usage, readiness, billing,
                               Razorpay, provider commands
   provider.json               the provider's seller details, billing rules and plan catalogue
-  default_policy.json         starting consent policy (ShopSmart Customer Data Inventory)
-  default_retention.json      starting retention schedule
-  default_breach.json         starting detectors, clocks and anomaly settings
-  default_datamap.json        starting data map declarations
+  client_config.py            loads and checks the client folder and the industry templates
   dpdp_baseline.py            the DPDP baseline: which rules are fixed by law and the limits on them (§5.11)
   pii_engine.py               PII detection v2: validators, checksums, fused verdicts (§5.7b)
   pii_ner_worker.py           optional local language model for names and places (runs in .pii-venv)
