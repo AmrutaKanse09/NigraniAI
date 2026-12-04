@@ -23,7 +23,7 @@ Read-only bridge to the ShopSmart shop database plus a versioned policy store.
   from the provider's catalogue (provider.json); invoices with GST are issued when a billing cycle
   closes and paid with Razorpay (data/billing.json).
 
-This copy is built for one client (CLIENT_NAME in .env) and handed over to them.
+This copy is built for one client (its client folder, NIGRANI_CLIENT_DIR) and handed over to them.
 
 Run the service:        python3 consent_service/server.py      (http://localhost:8091)
 Provider commands:      python3 consent_service/server.py help
@@ -62,6 +62,7 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):
         pass
 
+import client_config
 import dpdp_baseline
 import log_store
 
@@ -115,10 +116,22 @@ def now_iso():
 
 
 # ---------------------------------------------------------------- the client this copy is built for
-# One copy of this system is built for and handed over to one client company. Its name appears in
-# the dashboard, notices, invoices and the AI's instructions; its data sources are the .env settings.
-CLIENT_NAME = (os.getenv("CLIENT_NAME") or "ShopSmart").strip()
-CLIENT_ID = (os.getenv("CLIENT_ID") or re.sub(r"[^a-z0-9]+", "-", CLIENT_NAME.lower()).strip("-") or "client").strip()
+# One copy of this system is built for and handed over to one client company. Who it is (name, industry,
+# what its users are called) and where its data is come from its client folder (NIGRANI_CLIENT_DIR,
+# see client_config.py); secrets stay in .env. CLIENT_NAME / CLIENT_ID in .env still work, but the
+# client folder wins.
+try:
+    CLIENT_CFG = client_config.load_client()
+except client_config.ConfigError as _e:
+    sys.exit(f"[consent] cannot start: {_e}")
+CLIENT = CLIENT_CFG["client"]
+ENTITY_MAP = CLIENT_CFG["entity_map"]
+CLIENT_NAME = CLIENT["name"]
+CLIENT_ID = CLIENT["client_id"]
+for _k, _v in (("CLIENT_NAME", CLIENT_NAME), ("CLIENT_ID", CLIENT_ID)):
+    if os.getenv(_k) and os.getenv(_k).strip() != _v:
+        print(f"[consent] warning: {_k}={os.getenv(_k).strip()!r} in .env differs from client.json ({_v!r}); "
+              f"using client.json ({CLIENT_CFG['dir']})", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- Supabase (read-only)
@@ -255,6 +268,38 @@ def _ts(v):
 ERASED_EMAIL = re.compile(r"erased|deleted|anonym|redacted|\.invalid$", re.I)
 
 
+def _key(label):
+    """A display label as a reply key: "Active sessions" -> "active_sessions"."""
+    return re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+
+
+def erasure_labels():
+    """{key: label} for every check and "remaining" count in /api/retention/erasure, from the entity map,
+    so the dashboard can show any client's keys without knowing them."""
+    em = ENTITY_MAP
+    p, e = em["principal"], em["erasure"]
+    labels = {}
+    if p.get("name") and e.get("anonymised_name"):
+        labels["profile_anonymised"] = "Profile anonymised"
+    if p.get("email"):
+        labels["email_replaced"] = "Email replaced"
+    if p.get("phone"):
+        labels["phone_removed"] = "Phone removed"
+    if e.get("marketing_column"):
+        labels["marketing_off"] = "Marketing off"
+    for ln in em["linked"]:
+        if ln["on_erasure"] == "delete":
+            labels[f"{_key(ln['label'])}_deleted"] = f"{ln['label']} deleted"
+    if em.get("sessions"):
+        labels["sessions_revoked"] = "Sessions revoked"
+    for ln in em["linked"]:
+        if ln["on_erasure"] != "keep":
+            labels[_key(ln["label"])] = ln["label"]
+    if em.get("sessions"):
+        labels["active_sessions"] = "Active sessions"
+    return labels
+
+
 def erasure_status(delay_seconds, marketing_column):
     """Erasure requests with a per-customer checklist, computed here so the
     browser gets only true/false answers, never the personal data itself."""
@@ -264,7 +309,7 @@ def erasure_status(delay_seconds, marketing_column):
         marketing_column = ""
     reqs = _all("customers", "*", [("or", "(deletion_requested_at.not.is.null,erased_at.not.is.null)")])
     if not reqs:
-        return {"requests": [], "checked_at": now.isoformat(timespec="seconds")}
+        return {"requests": [], "labels": erasure_labels(), "checked_at": now.isoformat(timespec="seconds")}
     ids = ",".join(str(r["id"]) for r in reqs)
     count_by = lambda rows, key: {str(k): sum(1 for r in rows if str(r.get(key)) == str(k)) for k in {r.get(key) for r in rows}}
     addresses = count_by(_all("customer_addresses", "customer_id", [("customer_id", f"in.({ids})")]), "customer_id")
@@ -303,7 +348,8 @@ def erasure_status(delay_seconds, marketing_column):
             status = "overdue" if due and now > due else "pending"
         out.append({"id": cid, "requested_at": r.get("deletion_requested_at"), "erased_at": r.get("erased_at"),
                     "due_at": due.isoformat() if due else None, "status": status, "checks": checks, "remaining": remaining})
-    return {"requests": sorted(out, key=lambda x: str(x["requested_at"]), reverse=True), "checked_at": now.isoformat(timespec="seconds")}
+    return {"requests": sorted(out, key=lambda x: str(x["requested_at"]), reverse=True), "labels": erasure_labels(),
+            "checked_at": now.isoformat(timespec="seconds")}
 
 
 def inactivity_status(after_days, notice_hours, limit=200):
@@ -4621,7 +4667,7 @@ STORE_ACTIONS = {"policy": ("consent:ReadFindings", "consent:EditPolicy", "conse
                  "retention-policy": ("retention:ReadSchedule", "retention:EditSchedule", "retention:RestoreScheduleVersion"),
                  "breach-policy": ("breach:ReadSignals", "breach:EditDetectors", "breach:RestoreDetectorsVersion")}
 ROUTE_ACTIONS = [
-    ("GET", r"/api/(me|audit|ai/status|iam/catalog|dpdp-baseline)", None),
+    ("GET", r"/api/(me|audit|ai/status|iam/catalog|dpdp-baseline|client)", None),
     ("GET", r"/api/iam", ("iam:ListUsers", "iam:ListPolicies")),
     ("POST", r"/api/iam/validate", ("iam:ListPolicies", "iam:ManagePolicies")),
     ("POST", r"/api/iam/simulate", "iam:SimulatePolicy"),
@@ -4773,6 +4819,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, datamap_view())
             if path.path == "/api/pii":
                 return self.send(200, pii_view())
+            if path.path == "/api/client":
+                return self.send(200, client_config.public_profile(CLIENT_CFG))
             if path.path == "/api/me":
                 eff = effective(user)
                 return self.send(200, {"email": user, "root": user == ROOT_EMAIL, "allowed": [a for a, d in eff.items() if d == "allow"],

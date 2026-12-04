@@ -95,9 +95,8 @@ Page guide shortcuts: [DPDP baseline](#511-dpdp-baseline-fixed-legal-rules) · [
 Copy `.env.example` to `.env` in the project root and fill it in (read by `consent_service/server.py`; never served, never committed). Put comments on their own lines: anything after a value is read as part of it.
 
 ```ini
-# shown in the dashboard, notices, invoices, AI instructions
-CLIENT_NAME=ShopSmart
-CLIENT_ID=shopsmart
+# the client folder: who the client is and where its data is (relative to dashboard/)
+NIGRANI_CLIENT_DIR=../clients/shopsmart
 
 # NigraniAI project: dashboard sign-in and ShopSmart's logs
 SUPABASE_URL=https://<guardrail-ref>.supabase.co
@@ -938,11 +937,33 @@ Common errors: 401 not signed in · 403 access denied · 409 stale edit · 429 u
 
 ## 10. Configuration
 
+### The client folder
+
+Who the client is and how its data is laid out live in one folder, `NIGRANI_CLIENT_DIR` (default
+`../clients/shopsmart`), not in the code. `consent_service/client_config.py` reads and checks it at start; a
+wrong file stops the service with a message naming the file and key (for example
+`shopsmart/entity-map.json: linked[2].hold: is required when on_erasure is 'keep'`).
+
+| File | Holds |
+|---|---|
+| `client.json` | name, industry, template, description, what its users are called (`principal_label`), database kind and `.env` prefix, where logs come from |
+| `entity-map.json` | the data principal's table and columns, the erasure columns, linked tables and what happens to them on erasure (`delete`, `anonymise`, `report`, `keep` with a legal `hold`), sessions, activity signals |
+| `log-mapping.json` | how the client's own log fields map to the NigraniAI Log Format (same format as the log service) |
+
+Secrets never go in the folder: they stay in `.env` under the prefix named in `client.json`.
+`GET /api/client` gives any signed-in user `{name, industry, template, principal_label}` for the screens'
+wording. `/api/retention/erasure` also returns `labels` ({key: label}) for its checks and remaining counts.
+
+`tests/golden_shopsmart.py` records what the service answers for ShopSmart (`tests/golden/`) and
+`--compare` shows any difference, so a change can prove it kept ShopSmart's results. `tests/test_client_config.py`
+checks the folder rules.
+
 ### `.env` (server only)
 
 | Key | Required | Meaning |
 |---|---|---|
-| `CLIENT_NAME`, `CLIENT_ID` | yes | the client this copy is built for (default `ShopSmart`) |
+| `NIGRANI_CLIENT_DIR` | no | the client folder, relative to `dashboard/` (default `../clients/shopsmart`); see "The client folder" below |
+| `CLIENT_NAME`, `CLIENT_ID` | no | older way to name the client; `client.json` wins (a warning is printed if they differ) |
 | `SUPABASE_URL` | yes | NigraniAI project: sign-in and logs |
 | `GUARDRAIL_ANON_KEY` | yes | verifies sign-ins; reads logs with the user's JWT |
 | `SUPABASE_SERVICE_KEY` | yes | Auth admin API: creating, deactivating and deleting staff accounts |
@@ -1096,7 +1117,9 @@ central project of the operator's choice. It is off unless the three `CENTRAL_*`
 ## 13. Building the next client's copy
 
 1. **Copy** the project without `consent_service/data/` (each copy starts with an empty data folder).
-2. **`.env`:** the new client's `CLIENT_NAME` / `CLIENT_ID`, their NigraniAI-format log project and
+2. **Client folder:** `clients/<id>/` with `client.json`, `entity-map.json` and `log-mapping.json` (copy
+   `clients/shopsmart/` and change it; see "The client folder"), and `NIGRANI_CLIENT_DIR` pointing at it.
+   **`.env`:** their NigraniAI-format log project and
    shop database URLs and keys, `ROOT_EMAIL` for their admin, your `GROK_API_KEY` and Razorpay keys.
 3. **`frontend/config.js`:** their NigraniAI URL and anon key, and the service URL.
 4. **`provider.json`:** your seller details, their plan catalogue and prices, `initial_plan`.
