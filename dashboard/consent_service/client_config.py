@@ -222,3 +222,127 @@ def public_profile(cfg: dict) -> dict:
     c = cfg["client"]
     return {"name": c["name"], "industry": c["industry"], "template": c["template"],
             "principal_label": dict(c["principal_label"])}
+
+
+# ---------------------------------------------------------------- industry templates (templates/<id>/)
+def templates_dir(cfg: dict | None = None) -> Path:
+    """NIGRANI_TEMPLATES_DIR, else the templates/ folder next to clients/ (the team repo's layout)."""
+    raw = (os.getenv("NIGRANI_TEMPLATES_DIR") or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        return (p if p.is_absolute() else DASHBOARD / p).resolve()
+    base = Path(cfg["dir"]) if cfg else client_dir()
+    return (base.parent.parent / "templates").resolve()
+
+
+def starting_file(cfg: dict, name: str) -> Path | None:
+    """A starting rule set (default_policy.json, ...): the client's own copy (written when the client was
+    activated) wins over its industry template's. None if neither has it."""
+    for d in (Path(cfg["dir"]), templates_dir(cfg) / cfg["client"]["template"]):
+        if (d / name).is_file():
+            return d / name
+    return None
+
+
+def check_schema(value, schema: dict, where: str = "$") -> list[str]:
+    """The small part of JSON Schema that templates/schema.json uses (type, const, enum, required,
+    properties, additionalProperties: false, items, minItems, minLength, maxLength, minimum, pattern).
+    Returns a list of problems; empty means valid."""
+    out = []
+    t = schema.get("type")
+    types = {"object": dict, "array": list, "string": str, "boolean": bool}
+    if t == "integer":
+        if not isinstance(value, int) or isinstance(value, bool):
+            return [f"{where}: must be a whole number"]
+    elif t in types and not isinstance(value, types[t]):
+        return [f"{where}: must be a {t}"]
+    if "const" in schema and value != schema["const"]:
+        out.append(f"{where}: must be {schema['const']!r}")
+    if "enum" in schema and value not in schema["enum"]:
+        out.append(f"{where}: must be one of {', '.join(map(str, schema['enum']))} (found {value!r})")
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            out.append(f"{where}: is empty")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            out.append(f"{where}: is longer than {schema['maxLength']} characters")
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            out.append(f"{where}: {value!r} does not match {schema['pattern']}")
+    if isinstance(value, int) and not isinstance(value, bool) and "minimum" in schema and value < schema["minimum"]:
+        out.append(f"{where}: must be at least {schema['minimum']}")
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for k in schema.get("required", []):
+            if k not in value:
+                out.append(f"{where}.{k}: is required")
+        for k, v in value.items():
+            if k in props:
+                out += check_schema(v, props[k], f"{where}.{k}")
+            elif schema.get("additionalProperties") is False:
+                out.append(f"{where}.{k}: is not a known key")
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            out.append(f"{where}: needs at least {schema['minItems']} item(s)")
+        if "items" in schema:
+            for i, v in enumerate(value):
+                out += check_schema(v, schema["items"], f"{where}[{i}]")
+    return out
+
+
+def check_template(tpl: dict, schema: dict) -> list[str]:
+    """Schema problems plus the rules a schema can't say: ids unique, hints point at real purposes and
+    holds, patterns compile, legal minimums name a table pattern."""
+    problems = check_schema(tpl, schema)
+    if problems:
+        return problems
+    purposes = [p["id"] for p in tpl["purposes"]]
+    rules = [r["id"] for r in tpl["retention"]]
+    for what, ids in (("purposes", purposes), ("retention", rules)):
+        dup = {i for i in ids if ids.count(i) > 1}
+        if dup:
+            problems.append(f"$.{what}: duplicate id(s) {', '.join(sorted(dup))}")
+    for i, h in enumerate(tpl["table_hints"]):
+        w = f"$.table_hints[{i}]"
+        if h["purpose"] not in purposes:
+            problems.append(f"{w}.purpose: {h['purpose']!r} is not a purpose of this template")
+        if h["on_erasure"] == "keep" and h.get("hold") not in rules:
+            problems.append(f"{w}.hold: on_erasure 'keep' needs the id of a retention rule (found {h.get('hold')!r})")
+    for i, r in enumerate(tpl["retention"]):
+        w = f"$.retention[{i}]"
+        if r["type"] in ("age", "legal_minimum") and not r.get("table_pattern"):
+            problems.append(f"{w}.table_pattern: an {r['type']} rule needs one")
+        if r["type"] == "legal_minimum" and not r["legal"]:
+            problems.append(f"{w}.legal: a legal minimum must be legal: true")
+        if r["legal"] and not r.get("ref"):
+            problems.append(f"{w}.ref: a legal rule must cite its law")
+    for i, p in [(i, h["pattern"]) for i, h in enumerate(tpl["table_hints"])] + \
+                [(i, r.get("table_pattern")) for i, r in enumerate(tpl["retention"]) if r.get("table_pattern")]:
+        try:
+            re.compile(p)
+        except re.error as e:
+            problems.append(f"pattern {p!r}: {e}")
+    return problems
+
+
+def load_templates(root: Path | None = None) -> list[dict]:
+    """Every valid templates/<id>/template.json (folder name = id). Folders starting with _ are shared parts."""
+    root = root or templates_dir()
+    schema_file = root / "schema.json"
+    if not schema_file.is_file():
+        raise ConfigError(f"templates/schema.json not found in {root} (set NIGRANI_TEMPLATES_DIR)")
+    schema = json.loads(schema_file.read_text(encoding="utf-8"))
+    out = []
+    for d in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("_")):
+        f = d / "template.json"
+        if not f.is_file():
+            continue
+        try:
+            tpl = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise ConfigError(f"templates/{d.name}/template.json: not valid JSON ({e})") from e
+        problems = check_template(tpl, schema)
+        if not problems and tpl["id"] != d.name:
+            problems = [f"$.id: {tpl['id']!r} must match the folder name {d.name!r}"]
+        if problems:
+            raise ConfigError(f"templates/{d.name}/template.json: " + "; ".join(problems[:5]))
+        out.append(tpl)
+    return out
