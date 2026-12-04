@@ -963,9 +963,35 @@ without them. Rules that cite an industry law are marked `needs_legal_review: tr
 them. `NIGRANI_TEMPLATES_DIR` overrides where templates are read from (default: `templates/` next to
 `clients/`).
 
+### Setup API (the wizard's backend)
+
+`consent_service/setup_api.py`, routes in `server.py`. **Root user only:** `setup:Read` / `setup:Write` are
+refused to everyone else, whatever their policies say.
+
+| Route | Does |
+|---|---|
+| `GET /api/setup/state` | the saved draft (`data/setup/draft.json`) and whether it was activated |
+| `POST /api/setup/test-db` | `{kind, url}` or `{kind: "supabase", supabase_url, service_key}` → the connector's `test()`; when the login can write, also `read_only_sql` to create a read-only user |
+| `POST /api/setup/discover` | same body → `{tables, personal_columns, foreign_keys, principal_candidates}` from table and column **names** (no values are read) |
+| `GET /api/setup/templates` | the industry templates |
+| `PUT /api/setup/draft` | saves the draft → `{saved, baseline: {ok, issues}, problems}`: names that don't exist in the database, client folder rules, anything weaker than the template's legal floor |
+| `POST /api/setup/activate` | only when there are no problems: writes `clients/<id>/` (the three client files and the four starting rule sets) and returns the `.env` lines to add |
+| `GET /api/setup/log-status` | `{source, last_line_at, lines_24h}` |
+
+**Secrets are never stored.** The connection URL or key is sent with `test-db` and `discover` only. It is
+removed from the draft, and error messages hide it. Activation prints `.env` lines with placeholders for the
+admin to fill in. The draft accepts the wizard's own field names as well as the contract's (C2, C3).
+
+Activation never replaces an existing client folder and never touches this copy's `data/`. The new client's
+copy creates version 1 of each rule set from its folder on first start. Its consent rules R1–R8, breach
+detectors D1–D7, clocks and anomaly settings are the same as every client's. Every legal minimum in its
+starting schedule is locked by the DPDP baseline.
+
+`test-db` and `discover` need the database drivers: `pip install -r requirements.txt`.
+
 `tests/golden_shopsmart.py` records what the service answers for ShopSmart (`tests/golden/`) and
 `--compare` shows any difference, so a change can prove it kept ShopSmart's results. `tests/test_client_config.py`
-checks the folder rules; `tests/test_templates.py` checks every template and that each client's holds exist in its template.
+checks the folder rules; `tests/test_templates.py` checks every template and that each client's holds exist in its template; `tests/test_setup_api.py` checks the setup API (`SETUP_TEST_DB=1` also against `test-apps/clinic`).
 
 ### `.env` (server only)
 
