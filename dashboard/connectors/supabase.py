@@ -10,7 +10,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .base import Connector, ConnectorError, validate_ident, validate_where
+from .base import (FALSE, Connector, ConnectorError, normalise_limit, normalise_offset, simplify_where,
+                   validate_ident, validate_where)
 
 
 class SupabaseConnector(Connector):
@@ -240,24 +241,13 @@ class SupabaseConnector(Connector):
 
     @staticmethod
     def _normalise_limit(limit, offset):
-        if limit is None:
-            limit = 1000
+        # Same rules as the SQL connectors. Supabase itself also caps a page at its max-rows (1000 by default).
+        return normalise_limit(limit, 1000, 100000), normalise_offset(offset)
 
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise ConnectorError("limit must be an integer.")
-
-        if limit < 1 or limit > 100000:
-            raise ConnectorError(
-                "limit must be between 1 and 100000."
-            )
-
-        if isinstance(offset, bool) or not isinstance(offset, int):
-            raise ConnectorError("offset must be an integer.")
-
-        if offset < 0:
-            raise ConnectorError("offset cannot be negative.")
-
-        return limit, offset
+    def primary_key(self, table):
+        """Primary-key columns, from the "<pk/>" marks in Supabase's OpenAPI description."""
+        props = self._load_openapi().get("definitions", {}).get(table, {}).get("properties", {})
+        return [c for c, p in props.items() if "<pk/>" in (p.get("description") or "")]
 
     @staticmethod
     def _literal(value):
@@ -297,8 +287,7 @@ class SupabaseConnector(Connector):
         return f"{operator}.{self._literal(value)}"
 
     def _build_where(self, table, where):
-        """Convert C4 filters into PostgREST query parameters."""
-        validate_where(where)
+        """Convert C4 filters (already validated and simplified) into PostgREST query parameters."""
 
         def render(clauses):
             expressions = []
@@ -393,11 +382,15 @@ class SupabaseConnector(Connector):
         limit=None,
         offset=0,
     ):
+        validate_where(where)
         self._check_table(table)
 
         limit, offset = self._normalise_limit(limit, offset)
         selected = self._normalise_columns(table, columns)
         ordering = self._normalise_order(table, order)
+        where = simplify_where(where)
+        if where is FALSE:
+            return []
 
         params = [
             ("select", selected),
@@ -421,7 +414,11 @@ class SupabaseConnector(Connector):
         return data
 
     def count(self, table, where=None):
+        validate_where(where)
         self._check_table(table)
+        where = simplify_where(where)
+        if where is FALSE:
+            return 0
 
         params = [("select", "*")]
         params.extend(self._build_where(table, where) or [])
