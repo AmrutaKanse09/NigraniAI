@@ -5,16 +5,18 @@ Receives a client's application logs in the client's own format, masks personal 
 
 ```
 client app ──POST /ingest──► RECEIVER ──► Kafka topic ──► WRITER ──► ClickHouse  nigrani.activity_logs
-              (API key)      check key        "nigrani.logs"   batches of 1,000 / 0.5 s
-                             map fields       7 days / 1 GB     skips ids already stored
-                             validate                           commits to Kafka only after
-                             mask personal data                 ClickHouse has it on disk
+              (API key)      check key        "nigrani.logs"   batches of 1,000 / 0.5 s     (last 90 days)
+                             map fields       7 days / 1 GB     skips ids already stored          │ daily
+                             validate                           commits to Kafka only after       ▼
+                             mask personal data                 ClickHouse has it on disk   archive files
+                                                                                            (.ndjson.gz, 400 days)
 ```
 
 Why this shape scales: Kafka absorbs bursts and lets more writers run side by side; ClickHouse stores logs
 compressed (ShopSmart's logs take 1/17 of their size) and counts or searches billions of rows quickly. Many
-clients share one table, kept apart by `client_id`. Rows are kept 400 days (DPDP Rules, Rule 8(3) asks for
-one year), then removed automatically.
+clients share one table, kept apart by `client_id`. ClickHouse holds the last 90 days; older logs move once a
+day to compressed archive files that are kept 400 days (DPDP Rules, Rule 8(3) asks for one year), then removed
+(section 7).
 
 **Nothing is lost and nothing is doubled.** The receiver says "accepted" only after Kafka has stored every
 line (`acks=all`, idempotent producer). The writer tells Kafka a batch is done only after ClickHouse has it on
@@ -153,7 +155,54 @@ Reads `guardrail.activity_logs` (never writes to Supabase) and copies it into Cl
 skipping rows already there; progress is kept in `data/import-<client>.json`. ShopSmart's 44,935 lines took
 52 seconds. `--follow` bridges the time until the client's apps send to `/ingest` themselves.
 
-## 7. Settings (environment variables, all optional)
+## 7. Archive: logs older than 90 days
+
+The writer moves logs older than 90 days out of ClickHouse once a day (a minute after it starts, then every
+24 hours), into one compressed file per client per day:
+
+```
+data/archive/shopsmart/2026/08/2026-08-14_20261204T173832720Z.ndjson.gz   the logs, one JSON line each (NigraniAI Log Format)
+data/archive/shopsmart/2026/08/2026-08-14_20261204T173832720Z.json        manifest: rows, sha256, status "done"
+```
+
+```bash
+java -jar target/log-service.jar archive --dry-run          # which client-days would move
+java -jar target/log-service.jar archive                    # move them now
+java -jar target/log-service.jar archive --client shopsmart # one client only
+```
+
+**Nothing is lost or archived twice.** For each day the archiver saves the exact ids it is moving
+(`nigrani.archive_batches`), writes them to a temporary file, reads the whole file back and counts it, renames
+it, writes the manifest, and only then deletes exactly those ids from ClickHouse and checks they are gone. A
+log that arrives late for an archived day stays in ClickHouse and goes into a second file for that day the next
+night; files are never rewritten. If the process dies at any step, the next run removes a half-written file
+(its rows are still in ClickHouse) or finishes a delete that was cut off. Tested by killing it at six points
+during a 44,935-line run: every line ended up in exactly one file.
+
+**Kept 400 days**, then the files are removed. `NIGRANI_ARCHIVE_KEEP_DAYS` can be raised but not set below 365:
+the DPDP Rules require processing logs for one year.
+
+**Searching the archive** without loading it back: ClickHouse reads the folder (read-only, mounted in
+`docker-compose.yml`). In http://localhost:8123/play:
+
+```sql
+SELECT logged_at, service, level, message
+FROM file('archive/shopsmart/2026/08/*.ndjson.gz', 'JSONEachRow')
+WHERE message ILIKE '%refund%'
+ORDER BY logged_at
+```
+
+Use `toDate(parseDateTime64BestEffort(logged_at))` to group by day. Without ClickHouse: `gzip -dc <file> | grep …`.
+
+**Size:** ShopSmart's 44,935 lines are 4.6 MB archived (about 100 bytes a line), written in 4.5 s with 170 MB of
+memory. The dashboard (with `LOG_STORE=clickhouse`) shows only the last 90 days; archived days are reached
+with the query above.
+
+**Later, on a server:** point `NIGRANI_ARCHIVE_DIR` at a disk of its own, and copy the folder to S3 (for
+example `aws s3 sync data/archive s3://<bucket>/archive` nightly, with S3 Object Lock for tamper-proof
+storage). The archiver can write to S3 directly once a server is chosen.
+
+## 8. Settings (environment variables, all optional)
 
 | Variable | Default | |
 |---|---|---|
@@ -166,8 +215,12 @@ skipping rows already there; progress is kept in `data/import-<client>.json`. Sh
 | `NIGRANI_CLICKHOUSE_URL` | `http://localhost:8123` | ClickHouse HTTP address |
 | `NIGRANI_CLICKHOUSE_USER` / `_PASSWORD` | `nigrani` / `nigrani-local` | ClickHouse login |
 | `NIGRANI_OUT` | `data/out` | file sink folder; refused rows go to `data/dead-letter/` |
+| `NIGRANI_ARCHIVE` | `daily` | `off` stops the writer's daily archive (the `archive` command still works) |
+| `NIGRANI_ARCHIVE_DIR` | `data/archive` | where archive files go (ClickHouse reads `data/archive` for searches) |
+| `NIGRANI_HOT_DAYS` | `90` | logs older than this move from ClickHouse to the archive |
+| `NIGRANI_ARCHIVE_KEEP_DAYS` | `400` | archive files older than this are removed (at least 365) |
 
-## 8. Code map
+## 9. Code map
 
 | File | Does |
 |---|---|
@@ -180,17 +233,19 @@ skipping rows already there; progress is kept in `data/import-<client>.json`. Sh
 | `Writer.java` | Kafka → sink in batches; commits offsets only after the sink stored them |
 | `Sink.java` | where rows go |
 | `ClickHouseSink.java` | batch insert into ClickHouse, skips ids already stored, sets refused rows aside |
+| `Archiver.java` | daily move of logs older than 90 days to `.ndjson.gz` files; removes files after 400 days |
 | `FileSink.java` | local NDJSON files (no Docker needed) |
-| `clickhouse-schema.sql` | the ClickHouse table (created on start) |
+| `clickhouse-schema.sql` | the ClickHouse tables (created on start) |
 | `Topics.java` | creates the topic with its 7-day / 1 GB limit |
 | `Check.java` | the `check` dry run |
 
 Tests: `mvn test` (30 tests: masking, mapping, validation, keys, file sink, writer retries, ingest), and with
-ClickHouse running `NIGRANI_TEST_CLICKHOUSE=1 mvn test` (2 more against the real ClickHouse).
+ClickHouse running `NIGRANI_TEST_CLICKHOUSE=1 mvn test` (10 more against the real ClickHouse: storing rows, and the
+archive: old days moved, recent ones kept, late lines, crashes, half-written files, removal after 400 days).
 
 ## Not done yet
 
-- **Archive:** logs older than 90 days exported to compressed files (S3 later).
+- **Archive to S3:** the archive is a local folder today (section 7).
 - **`database_logs`:** database events (`kind: "db"`) are not accepted yet.
 - **Load test** (2,000 lines/s for 10 min), a `/metrics` endpoint, and Fluent Bit / OpenTelemetry examples.
 - **Production Kafka:** more than one broker, TLS and authentication, before it holds real clients' logs.

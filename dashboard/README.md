@@ -1020,6 +1020,8 @@ scan, data map, evidence) and the pages' reads (Log Telemetry, Dashboard charts,
 which then go through `GET`/`HEAD /api/logs/activity_logs`. That route accepts the same PostgREST queries the
 pages already send and answers them from ClickHouse (`consent_service/log_store.py`), only for this copy's
 `CLIENT_ID`, with every value passed as a query parameter. Switching back to `supabase` is a restart.
+ClickHouse keeps the last 90 days; older logs move each night to the log service's archive files (kept 400
+days; `log-service/README.md` section 7), so with `clickhouse` the pages and scans cover the last 90 days.
 
 What stays in Supabase: sign-in, `database_logs`, and the flags Supabase computes on its own copy of the logs
 (`compliance_alerts`, `rule_*` views). Logs imported from Supabase keep their ids, so those flags still show;

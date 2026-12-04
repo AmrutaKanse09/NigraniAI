@@ -16,7 +16,9 @@ import java.util.Properties;
  *   writer                only Kafka → local files
  *   keygen &lt;client_id&gt;    print a new API key and the line for config/clients.json
  *   check &lt;mapping&gt; &lt;file&gt;  try a client's mapping on a log file (no Kafka needed): what passes, what is rejected, what is masked
+ *   archive [--dry-run] [--client ID]   move logs older than NIGRANI_HOT_DAYS from ClickHouse to archive files now
  * </pre>
+ * The writer (all, writer) also runs the archive once a day when the sink is ClickHouse (NIGRANI_ARCHIVE=off stops it).
  */
 public final class Main {
     private static final Logger LOG = LoggerFactory.getLogger(Main.class);
@@ -33,6 +35,7 @@ public final class Main {
                 }
                 System.exit(Check.run(java.nio.file.Path.of(args[1]), java.nio.file.Path.of(args[2])));
             }
+            case "archive" -> System.exit(archiveNow(cfg, args));
             case "receiver" -> runReceiver(cfg);
             case "writer" -> runWriter(cfg, true);
             case "all" -> {
@@ -42,10 +45,58 @@ public final class Main {
                 Runtime.getRuntime().addShutdownHook(new Thread(w::stop));
             }
             default -> {
-                System.err.println("usage: java -jar target/log-service.jar [all|receiver|writer|keygen <client_id>|check <mapping> <file>]");
+                System.err.println("usage: java -jar target/log-service.jar [all|receiver|writer|keygen <client_id>|check <mapping> <file>|archive [--dry-run] [--client ID]]");
                 System.exit(2);
             }
         }
+    }
+
+    private static Archiver archiver(Config cfg) throws Exception {
+        ClickHouseSink ch = new ClickHouseSink(cfg.clickhouseUrl(), cfg.clickhouseUser(), cfg.clickhousePassword(),
+                cfg.outDir().resolveSibling("dead-letter")).ensureSchema();
+        return new Archiver(ch, cfg.archiveDir(), cfg.hotDays(), cfg.archiveKeepDays(), java.time.Clock.systemUTC());
+    }
+
+    private static int archiveNow(Config cfg, String[] args) throws Exception {
+        boolean dry = false;
+        String client = null;
+        for (int i = 1; i < args.length; i++) {
+            if (args[i].equals("--dry-run")) dry = true;
+            else if (args[i].equals("--client") && i + 1 < args.length) client = args[++i];
+            else {
+                System.err.println("usage: java -jar target/log-service.jar archive [--dry-run] [--client ID]");
+                return 2;
+            }
+        }
+        Archiver.Result r = archiver(cfg).run(client, dry);
+        if (dry) {
+            System.out.println(r.days().isEmpty()
+                    ? "nothing older than " + cfg.hotDays() + " days in ClickHouse"
+                    : r.days().size() + " client-days older than " + cfg.hotDays() + " days would be archived:");
+            r.days().forEach(d -> System.out.println("  " + d));
+        } else {
+            System.out.println("archived " + r.rows() + " rows into " + r.files() + " files; finished " + r.resumed()
+                    + " interrupted; removed " + r.pruned() + " files older than " + cfg.archiveKeepDays() + " days → " + cfg.archiveDir().toAbsolutePath());
+        }
+        return 0;
+    }
+
+    /** The daily archive, in the writer process: first a minute after start, then every 24 hours. */
+    private static void scheduleArchive(Config cfg) throws Exception {
+        Archiver a = archiver(cfg);
+        var timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "archiver");
+            t.setDaemon(true);
+            return t;
+        });
+        timer.scheduleWithFixedDelay(() -> {
+            try {
+                a.run(null, false);
+            } catch (Exception e) {
+                LOG.error("archive failed (nothing was deleted that isn't in a verified file); retrying in 24 h: {}", e.toString());
+            }
+        }, 1, 24 * 60, java.util.concurrent.TimeUnit.MINUTES);
+        LOG.info("archive: daily, logs older than {} days → {} (kept {} days)", cfg.hotDays(), cfg.archiveDir().toAbsolutePath(), cfg.archiveKeepDays());
     }
 
     private static void keygen(String clientId) {
@@ -83,6 +134,7 @@ public final class Main {
                 : new ClickHouseSink(cfg.clickhouseUrl(), cfg.clickhouseUser(), cfg.clickhousePassword(),
                         cfg.outDir().resolveSibling("dead-letter")).ensureSchema();
         Writer w = new Writer(new KafkaConsumer<>(p), cfg.topic(), sink);
+        if (cfg.sink().equals("clickhouse") && cfg.archiveDaily()) scheduleArchive(cfg);
         Thread t = new Thread(() -> {
             try {
                 w.run();

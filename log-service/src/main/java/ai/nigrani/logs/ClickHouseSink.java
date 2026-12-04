@@ -188,16 +188,36 @@ public final class ClickHouseSink implements Sink {
         return send(sql, params, null);
     }
 
-    private String send(String sql, Map<String, String> params, String body) throws IOException {
+    /** Run a query and stream its result (for results too big to hold in memory). The caller closes it. */
+    InputStream stream(String sql, Map<String, String> params) throws IOException {
+        HttpRequest req = request(sql, params, null, Duration.ofMinutes(30));
+        HttpResponse<InputStream> res;
+        try {
+            res = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
+        }
+        if (res.statusCode() == 200) return res.body();
+        try (InputStream err = res.body()) {
+            throw new IOException("HTTP " + res.statusCode() + ": " + new String(err.readAllBytes(), StandardCharsets.UTF_8).strip());
+        }
+    }
+
+    private HttpRequest request(String sql, Map<String, String> params, String body, Duration timeout) {
         StringBuilder q = new StringBuilder("?wait_end_of_query=1");
         if (body != null) q.append("&query=").append(URLEncoder.encode(sql, StandardCharsets.UTF_8));
         params.forEach((k, v) -> q.append("&param_").append(k).append('=').append(URLEncoder.encode(v, StandardCharsets.UTF_8)));
-        HttpRequest req = HttpRequest.newBuilder(base.resolve(q.toString()))
-                .timeout(Duration.ofSeconds(60))
+        return HttpRequest.newBuilder(base.resolve(q.toString()))
+                .timeout(timeout)
                 .header("X-ClickHouse-User", user)
                 .header("X-ClickHouse-Key", password)
                 .POST(HttpRequest.BodyPublishers.ofString(body != null ? body : sql, StandardCharsets.UTF_8))
                 .build();
+    }
+
+    private String send(String sql, Map<String, String> params, String body) throws IOException {
+        HttpRequest req = request(sql, params, body, Duration.ofSeconds(60));
         HttpResponse<String> res;
         try {
             res = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));

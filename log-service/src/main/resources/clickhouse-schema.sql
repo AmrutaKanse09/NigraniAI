@@ -45,3 +45,16 @@ PARTITION BY toYYYYMM(logged_at)                             -- one part per mon
 ORDER BY (client_id, logged_at, id)                          -- each client's logs together, in time order
 TTL toDateTime(logged_at) + INTERVAL 400 DAY                 -- kept over a year (DPDP Rules, Rule 8(3)), then removed
 SETTINGS index_granularity = 8192, fsync_after_insert = 1;   -- an acknowledged insert is on disk
+
+-- The archiver's working list: the exact ids it put in one archive file, so it deletes those rows and no
+-- others (a late line for the same day stays for the next file). Emptied after each file; 30 days as a backstop.
+CREATE TABLE IF NOT EXISTS nigrani.archive_batches
+(
+    batch      String,
+    client_id  LowCardinality(String),
+    id         String,
+    created_at DateTime DEFAULT now()
+)
+ENGINE = MergeTree
+ORDER BY (batch, id)
+TTL created_at + INTERVAL 30 DAY;
