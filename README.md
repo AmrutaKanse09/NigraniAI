@@ -328,7 +328,7 @@ Start from [`dashboard/.env.example`](dashboard/.env.example).
 
 | Setting | Required | What it is |
 |---|---|---|
-| `CLIENT_NAME`, `CLIENT_ID` | yes | The client this copy belongs to; shown across the dashboard |
+| `NIGRANI_CLIENT_DIR` | no | The client folder (`client.json`, `entity-map.json`, `log-mapping.json`), relative to `dashboard/`; default `../clients/shopsmart` |
 | `SUPABASE_URL` | yes | NigraniAI Supabase project (sign-in and logs) |
 | `SUPABASE_SERVICE_KEY` | yes | Server-only key for managing staff accounts |
 | `GUARDRAIL_ANON_KEY` | yes | Public key used to verify sign-ins; logs are read with the user's own login |
