@@ -5,20 +5,52 @@ schema() preserves the legacy shop_schema() format.
 all_rows() preserves the legacy _all(table, select, extra) behavior.
 """
 
+import threading
+
 from . import from_env
 from .base import ConnectorError
 
 
 _connector = None
+_connector_lock = threading.Lock()
 
 
 def _get_connector():
     global _connector
 
-    if _connector is None:
-        _connector = from_env(prefix="SHOP_")
+    with _connector_lock:
+        if _connector is None:
+            _connector = from_env(prefix="SHOP_")
 
     return _connector
+
+
+def _split_list(text):
+    """Split a PostgREST list on commas, keeping "quoted, values" whole and unquoting them."""
+    items, cur, quoted, escaped, depth = [], [], False, False, 0
+    for ch in text:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+        elif quoted and ch == "\\":
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif ch == "(" and not quoted:
+            depth += 1
+            cur.append(ch)
+        elif ch == ")" and not quoted:
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and not quoted and depth == 0:
+            items.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if quoted or depth:
+        raise ConnectorError(f"Unbalanced quotes or brackets in filter: {text!r}")
+    items.append("".join(cur).strip())
+    return [i for i in items if i != ""]
 
 
 def schema() -> dict:
@@ -68,7 +100,7 @@ def _legacy_filters_to_c4(extra):
             inner = expression[1:-1]
             alternatives = []
 
-            for part in inner.split(","):
+            for part in _split_list(inner):
                 pieces = part.split(".", 2)
 
                 if len(pieces) != 3:
@@ -95,13 +127,7 @@ def _legacy_filters_to_c4(extra):
         # Legacy IN condition:
         # ("customer_id", "in.(1,2,3)")
         if expression.startswith("in.(") and expression.endswith(")"):
-            inner = expression[4:-1]
-
-            values = [
-                value.strip()
-                for value in inner.split(",")
-                if value.strip()
-            ]
+            values = _split_list(expression[4:-1])
 
             clauses.append([column, "in", values])
             continue
@@ -162,17 +188,23 @@ def all_rows(table: str, select: str = "*", where=None, *, extra=None) -> list[d
         # Convert the old ShopSmart/PostgREST filter format.
         c4_where = _legacy_filters_to_c4(where)
 
-    connector = _get_connector()
+    return page_all(_get_connector(), table, select, c4_where)
 
+
+def page_all(connector, table, select="*", where=None, page_size=1000) -> list[dict]:
+    """Every matching row, 1,000 at a time, sorted by the primary key so that no row is skipped or
+    repeated between pages (without a fixed order the database may return pages in any order)."""
+
+    order = ", ".join(connector.primary_key(table)) or None
     rows = []
     offset = 0
-    page_size = 1000
 
     while True:
         page = connector.select(
             table=table,
             columns=select,
-            where=c4_where,
+            where=where,
+            order=order,
             limit=page_size,
             offset=offset,
         )

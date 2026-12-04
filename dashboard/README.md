@@ -1006,6 +1006,25 @@ The ML model, scan results and log windows live only in memory and are rebuilt a
 
 ---
 
+### Reading other databases (connectors)
+
+`connectors/` reads a client's own database, PostgreSQL, MySQL or Supabase, through one interface:
+`test()`, `schema()`, `foreign_keys()`, `primary_key(table)`, `count(table, where)` and
+`select(table, columns, where, order, limit, offset)`. Build one with `connectors.from_settings({"DB_KIND":
+"postgres", "DB_URL": ...})`, or `connectors.from_env("SHOP_")` (`SHOP_DB_KIND`, default `supabase`).
+
+- **Read-only:** every session is opened read-only, and `test()` reports `read_only: false` when the login
+  could write (directly or through a role), so the onboarding can ask for a SELECT-only login instead.
+- **Safe:** table and column names must exist in the database and are quoted; values are always parameters.
+- **Same results everywhere:** `["col", "eq", None]` is IS NULL, an empty `in` list matches nothing, and values
+  come back as Supabase returns them (times as UTC ISO text, numbers, true/false, JSON objects).
+- **Fit for the server:** a pool of 4 connections per database (parallel requests never share one), a dropped
+  connection is replaced and the query retried once, the column list is cached for 30 s, 20 s query limit.
+
+Not used by the pages yet: the dashboard still reads ShopSmart through Supabase. `connectors/compat.py` gives
+the old `shop_schema()` and `_all()` shapes for the switch. Tests and the clinic test databases:
+`test-apps/clinic/README.md`. Needs `pip install -r requirements.txt` (psycopg, PyMySQL with `cryptography`).
+
 ## 12. Operations and provider commands
 
 Run on the server, next to `.env`:

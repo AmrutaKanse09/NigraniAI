@@ -40,9 +40,9 @@ def _missing_driver(kind: str) -> ConnectorError:
 
 
 def _load_env_file() -> dict:
-    """Parse the dashboard/.env file and return a dict of key-value pairs."""
+    """Parse the dashboard's .env file (the folder above connectors/) into a dict."""
     env = {}
-    env_path = os.path.join(os.path.dirname(__file__), "..", "..", "dashboard", ".env")
+    env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
     try:
         with open(env_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -90,31 +90,22 @@ def _required_setting(settings, key):
 
 
 def from_env(prefix: str = "SHOP_") -> Connector:
-    """Build a connector from environment variables."""
-    import os
-
+    """Build a connector from environment variables (falling back to the .env file).
+    The process environment is not changed."""
     env = _load_env_file()
-
-    for key, value in env.items():
-        os.environ.setdefault(key, value)
+    env.update(os.environ)
 
     kind, cls = _resolve_kind(
-        os.getenv(f"{prefix}DB_KIND", "supabase")
+        env.get(f"{prefix}DB_KIND") or "supabase"
     )
 
     if kind == "supabase":
-        url = _required_setting(
-            os.environ, f"{prefix}SUPABASE_URL"
-        )
-        key = _required_setting(
-            os.environ, f"{prefix}SUPABASE_SERVICE_KEY"
-        )
+        url = _required_setting(env, f"{prefix}SUPABASE_URL")
+        key = _required_setting(env, f"{prefix}SUPABASE_SERVICE_KEY")
 
         return cls(url=url, service_key=key)
 
-    db_url = _required_setting(
-        os.environ, f"{prefix}DB_URL"
-    )
+    db_url = _required_setting(env, f"{prefix}DB_URL")
 
     return cls(db_url=db_url)
 

@@ -1,5 +1,5 @@
 
--- Clinic test database schema (PostgreSQL)
+-- Clinic test database schema (PostgreSQL). Times are TIMESTAMPTZ (with time zone), as in Supabase projects.
 
 CREATE TABLE doctors (
     id SERIAL PRIMARY KEY,
@@ -11,7 +11,7 @@ CREATE TABLE clinic_staff (
     id SERIAL PRIMARY KEY,
     staff_name VARCHAR(100) NOT NULL,
     role VARCHAR(50),
-    created_at TIMESTAMP DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE patients (
@@ -26,19 +26,19 @@ CREATE TABLE patients (
     pincode VARCHAR(10),
     aadhaar_number VARCHAR(16),
     privacy_notice_version VARCHAR(20),
-    consented_at TIMESTAMP,
+    consented_at TIMESTAMPTZ,
     sms_reminders_opt_in BOOLEAN DEFAULT FALSE,
-    deletion_requested_at TIMESTAMP,
-    erased_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT NOW(),
+    deletion_requested_at TIMESTAMPTZ,
+    erased_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
     last_activity DATE
 );
 
 CREATE TABLE patient_logins (
     id SERIAL PRIMARY KEY,
     patient_id INTEGER NOT NULL REFERENCES patients(id),
-    created_at TIMESTAMP DEFAULT NOW(),
-    expires_at TIMESTAMP,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    expires_at TIMESTAMPTZ,
     revoked BOOLEAN DEFAULT FALSE
 );
 
@@ -46,9 +46,9 @@ CREATE TABLE appointments (
     id SERIAL PRIMARY KEY,
     patient_id INTEGER NOT NULL REFERENCES patients(id),
     doctor_id INTEGER NOT NULL REFERENCES doctors(id),
-    slot_at TIMESTAMP NOT NULL,
+    slot_at TIMESTAMPTZ NOT NULL,
     reason TEXT,
-    created_at TIMESTAMP DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE prescriptions (
@@ -64,7 +64,7 @@ CREATE TABLE lab_results (
     patient_id INTEGER NOT NULL REFERENCES patients(id),
     test_name VARCHAR(100) NOT NULL,
     result_text TEXT,
-    created_at TIMESTAMP DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 CREATE TABLE invoices (
@@ -72,5 +72,5 @@ CREATE TABLE invoices (
     patient_id INTEGER NOT NULL REFERENCES patients(id),
     amount_inr DECIMAL(10,2) NOT NULL,
     gstin VARCHAR(15),
-    paid_at TIMESTAMP
+    paid_at TIMESTAMPTZ
 );
