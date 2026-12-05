@@ -157,7 +157,7 @@ const Account = (() => {
   function prefsHtml() {
     const p = prefs();
     const seg = (k, opts) => `<div class="seg" role="radiogroup">${opts.map(([v, l]) => `<button role="radio" aria-checked="${p[k] === v}" class="${p[k] === v ? "on" : ""}" data-pref="${k}" data-val="${v}">${l}</button>`).join("")}</div>`;
-    return section("Appearance", "", `<div class="ac-row"><div><b>Theme</b><span>System follows your computer's light or dark setting.</span></div>${seg("theme", [["light", "Light"], ["dark", "Dark"], ["system", "System"]])}</div>`)
+    return section("Appearance", "", `<div class="ac-row"><div><b>Theme</b><span>System follows your computer's light or dark setting. Cyber is a dark security-console look.</span></div>${seg("theme", [["light", "Light"], ["dark", "Dark"], ["system", "System"], ["cyber", "Cyber"]])}</div>`)
       + section("Behaviour", "Saved to your account, so they follow you to other devices.", `
         <div class="ac-row"><div><b>Start page</b><span>Where the dashboard opens after you sign in.</span></div><select data-pref-select="start">${Object.entries(VIEWS).map(([k, l]) => `<option value="${k}" ${p.start === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
         <div class="ac-row"><div><b>Live updates</b><span>Refresh logs, charts and checks automatically. You can still pause from the top bar.</span></div><label class="switch"><input type="checkbox" data-pref-check="live" ${p.live ? "checked" : ""}><i></i></label></div>
