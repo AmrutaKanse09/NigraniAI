@@ -322,6 +322,18 @@ const Dashboard = (() => {
     $("dbAttn").innerHTML = items.length ? items.slice(0, 7).map((x) => `<button class="db-item" data-open="${x.view}"><span class="db-dot ${lvlCls[x.lvl]}"></span><span class="cp-row-main"><b>${esc(x.text)}</b><span>${esc(x.sub)}</span></span><span class="db-go">${esc(TITLES[x.view])} →</span></button>`).join("")
       + (items.length > 7 ? `<p class="cp-none">${nOf(items.length - 7, "more item")} in the sections.</p>` : "")
       : `<p class="cp-none">${ready ? "Nothing needs attention right now." : "Checking every module…"}</p>`;
+    // Status strip: the overall threat level from the same list, plus the headline numbers.
+    const strip = $("dbStatus");
+    if (strip && ready) {
+      const n = (l) => items.filter((x) => x.lvl === l).length;
+      const level = n(0) ? ["critical", "Critical", 4] : n(1) ? ["elevated", "Elevated", 3] : items.length ? ["guarded", "Guarded", 2] : ["secure", "Secure", 1];
+      const m = (label, v) => `<span class="m">${esc(label)} <b>${v}</b></span>`;
+      strip.innerHTML = `<span class="lvl ${level[0]}"><i></i>${level[0] === "secure" ? "System secure" : `Threat level: ${level[1]}`}</span>
+        <span class="bars lvl ${level[0]}" aria-hidden="true">${[1, 2, 3, 4].map((i) => `<b class="${i <= level[2] ? "on" : ""}"></b>`).join("")}</span><span class="sep"></span>
+        ${m("Critical", fmtN(n(0)))}${m("To act on", fmtN(n(1)))}${B && !B.error ? m("Breach signals", fmtN(B.signalsNew)) : ""}
+        <span class="when">${L && !L.error && L.last ? `Last log ${esc(up(F_LAST.format(new Date(L.last))))} IST` : ""}</span>`;
+      strip.hidden = false;
+    }
     $("dbAttnCount").textContent = items.length ? fmtN(items.length) : "";
     $("dbAttnCount").hidden = !items.length;
 
