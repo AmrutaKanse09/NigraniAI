@@ -2251,20 +2251,6 @@ td .an-gauge{display:inline-block;width:70px;vertical-align:middle;margin-right:
 /* First run (no client set up yet): only Setup in the navigation */
 body.setup-mode #nav [data-view]:not([data-view="setup"]){display:none}
 
-/* ================= Dashboard status strip (every theme) ================= */
-.db-status{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:12px 18px;margin-bottom:16px;border:1px solid var(--border);
-  border-radius:12px;background:var(--surface);font-size:13px;color:var(--text-2)}
-.db-status .lvl{display:inline-flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:12.5px}
-.db-status .lvl i{width:9px;height:9px;border-radius:50%;background:currentColor}
-.db-status .lvl.secure{color:var(--ok)}.db-status .lvl.guarded{color:var(--primary-text)}
-.db-status .lvl.elevated{color:var(--warn)}.db-status .lvl.critical{color:var(--err)}
-.db-status .bars{display:inline-flex;gap:3px}.db-status .bars b{width:14px;height:6px;border-radius:2px;background:var(--surface-3)}
-.db-status .bars b.on{background:currentColor}
-.db-status .m{display:inline-flex;gap:6px;align-items:baseline}.db-status .m b{color:var(--text);font-variant-numeric:tabular-nums}
-.db-status .sep{width:1px;align-self:stretch;background:var(--border)}
-.db-status .when{margin-left:auto;color:var(--muted)}
-@media (max-width:640px){.db-status{gap:10px 14px}.db-status .sep{display:none}.db-status .when{margin-left:0}}
-
 /* ================= Cyber theme: console effects ================= */
 [data-theme="cyber"] body{background-color:var(--bg);
   background-image:radial-gradient(1200px 600px at 85% -10%,rgba(34,211,238,.07),transparent 60%),
@@ -2281,7 +2267,7 @@ body.setup-mode #nav [data-view]:not([data-view="setup"]){display:none}
 [data-theme="cyber"] .btn.primary:hover{box-shadow:0 0 24px -4px rgba(34,211,238,.95)}
 [data-theme="cyber"] h1,[data-theme="cyber"] h2,[data-theme="cyber"] h3{letter-spacing:.01em}
 /* numbers, ids and times read like instrument data */
-[data-theme="cyber"] .db-kpi b,[data-theme="cyber"] .db-stat b,[data-theme="cyber"] .db-status .m b,[data-theme="cyber"] .tstatus,
+[data-theme="cyber"] .db-kpi b,[data-theme="cyber"] .db-stat b,[data-theme="cyber"] .tstatus,
 [data-theme="cyber"] .cp-tok,[data-theme="cyber"] .mono,[data-theme="cyber"] code{font-family:var(--mono)}
 [data-theme="cyber"] .db-kpi b{text-shadow:0 0 18px rgba(34,211,238,.35)}
 [data-theme="cyber"] .db-kpi b.bad{text-shadow:0 0 18px rgba(244,63,94,.55)}
@@ -2294,13 +2280,6 @@ body.setup-mode #nav [data-view]:not([data-view="setup"]){display:none}
 [data-theme="cyber"] .rt-pill.bad,[data-theme="cyber"] .db-dot.bad{box-shadow:0 0 12px -2px rgba(244,63,94,.75)}
 [data-theme="cyber"] .rt-pill.warn,[data-theme="cyber"] .db-dot.warn{box-shadow:0 0 12px -3px rgba(251,191,36,.7)}
 [data-theme="cyber"] .rt-pill.ok{box-shadow:0 0 12px -4px rgba(52,211,153,.7)}
-/* the status strip as a console header */
-[data-theme="cyber"] .db-status{background:linear-gradient(90deg,rgba(34,211,238,.08),rgba(11,18,29,.9) 40%);border-color:var(--border-strong);
-  box-shadow:var(--glow);font-family:var(--mono);font-size:12.5px}
-[data-theme="cyber"] .db-status .lvl i{box-shadow:0 0 10px currentColor;animation:cy-blink 2.4s ease-in-out infinite}
-[data-theme="cyber"] .db-status .lvl.critical i{animation-duration:.9s}
-[data-theme="cyber"] .db-status .bars b.on{box-shadow:0 0 8px currentColor}
-@keyframes cy-blink{0%,100%{opacity:1}50%{opacity:.35}}
 /* Log Telemetry reads like a terminal */
 [data-theme="cyber"] #view-telemetry .panel{background:rgba(5,10,16,.92)}
 [data-theme="cyber"] .c-msg{color:#cfe9f5}

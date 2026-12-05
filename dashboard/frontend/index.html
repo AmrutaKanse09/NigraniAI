@@ -14,7 +14,7 @@
   try { const t = localStorage.getItem("theme"); document.documentElement.dataset.theme = t === "dark" || t === "cyber" ? t : "light"; }
   catch { document.documentElement.dataset.theme = "light"; }
 </script>
-<link rel="stylesheet" href="style.css?v=84">
+<link rel="stylesheet" href="style.css?v=85">
 <script src="config.js?v=17"></script>
 </head>
 <body>
@@ -146,7 +146,6 @@
 
     <!-- DASHBOARD -->
     <section id="view-dashboard" class="view">
-      <div id="dbStatus" class="db-status" role="status" aria-live="polite" hidden></div>
       <div class="db-kpis">
         <button class="panel db-kpi" data-open="breach"><span class="db-k"><svg><use href="#i-breach"/></svg>Breach response</span><b id="dbBreachBig">–</b><small id="dbBreachSub">Checking…</small></button>
         <button class="panel db-kpi" data-open="consent"><span class="db-k"><svg><use href="#i-consent"/></svg>Consent &amp; purpose</span><b id="dbConsentBig">–</b><small id="dbConsentSub">Checking…</small></button>
@@ -461,7 +460,7 @@
 <script src="consent.js?v=45"></script>
 <script src="retention.js?v=15"></script>
 <script src="breach.js?v=17"></script>
-<script src="dashboard.js?v=16"></script>
+<script src="dashboard.js?v=17"></script>
 <script src="ai.js?v=14"></script>
 <script src="account.js?v=14"></script>
 <script src="iam.js?v=5"></script>
