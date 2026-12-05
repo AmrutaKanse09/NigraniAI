@@ -54,6 +54,16 @@ class Templates(unittest.TestCase):
                 if ln["on_erasure"] == "keep":
                     self.assertIn(ln["hold"], holds, f"{d.name}: {ln['table']} is held by {ln['hold']}, which its template doesn't define")
 
+    def test_reference_setup_is_the_shopsmart_client(self):
+        tpl = json.loads((ROOT / "ecommerce" / "template.json").read_text(encoding="utf-8"))
+        shop = ROOT.parent / "clients" / "shopsmart"
+        if not shop.is_dir():
+            self.skipTest("clients/shopsmart not found")
+        for key in ("entity_map", "log_mapping"):
+            ref = json.loads((ROOT / "ecommerce" / tpl["reference"][key]).read_text(encoding="utf-8"))
+            name = "entity-map.json" if key == "entity_map" else "log-mapping.json"
+            self.assertEqual(ref, json.loads((shop / name).read_text(encoding="utf-8")), f"{tpl['reference'][key]} must stay the same as clients/shopsmart/{name}")
+
     def test_checker_catches_mistakes(self):
         tpl = json.loads((ROOT / "ecommerce" / "template.json").read_text(encoding="utf-8"))
         cases = {

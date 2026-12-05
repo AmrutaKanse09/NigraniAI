@@ -2227,3 +2227,5 @@ td .an-gauge{display:inline-block;width:70px;vertical-align:middle;margin-right:
 .setup-done h3{margin:0 0 6px;font-size:14px}
 .setup-done .panel.ok{border-color:var(--ok)}
 .setup-done pre{white-space:pre-wrap;word-break:break-all;background:var(--surface-2);padding:10px 12px;border-radius:8px;font-size:12.5px}
+/* First run (no client set up yet): only Setup in the navigation */
+body.setup-mode #nav [data-view]:not([data-view="setup"]){display:none}

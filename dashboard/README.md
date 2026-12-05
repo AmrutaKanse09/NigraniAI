@@ -989,6 +989,38 @@ starting schedule is locked by the DPDP baseline.
 
 `test-db` and `discover` need the database drivers: `pip install -r requirements.txt`.
 
+### First run and the demo copy
+
+**Setup mode.** When the client folder (`NIGRANI_CLIENT_DIR`) doesn't exist yet, the service starts in setup
+mode: only sign-in and the Setup wizard work (root user), every other route answers 409, and the dashboard
+opens on Setup with nothing else in the navigation. Activating a client writes the folder; the next start runs
+normally. A folder that exists but is wrong still stops the service with a message.
+
+**Reference setups.** A template can carry the full setup of its reference database (`template.json`
+`"reference"`: an entity map and a log mapping in the template folder, plus the folder's `default_*.json`
+rule sets). The e-commerce template's reference is the ShopSmart demo shop. When discovery shows a database
+has every table and column that setup uses, the wizard fills in its answers; if the admin keeps them, the
+activated folder is exactly that setup. Discovery also infers links from column names (`customer_id` →
+`customers`), since many databases (ShopSmart's included) declare few foreign keys.
+
+**A demo from scratch** (on this computer; your working copy and its data are not touched):
+
+```bash
+python dashboard/tools/demo_copy.py create --env dashboard/.env --to ~/nigrani-demo   # sign-in settings only
+python dashboard/tools/demo_copy.py start --to ~/nigrani-demo                         # prints the two commands
+python dashboard/tools/demo_copy.py reset --to ~/nigrani-demo                         # back to "no client yet"
+```
+
+Open http://localhost:8092, sign in as the root user and follow Setup with the shop's details: e-commerce
+template, Supabase with the shop's URL and key (Supabase keys can't be limited to reading, so the wizard asks
+the admin to confirm that NigraniAI only reads), keep the suggested answers, Activate. In a demo copy
+(`NIGRANI_SETUP_WRITES_ENV=1`) Activate stores the tested connection in the copy's own `.env` and restarts the
+service, and the dashboard opens as the new client. Real installs never store the connection: they show the
+`.env` lines to add.
+
+Checked: a ShopSmart set up this way has a client folder identical to `clients/shopsmart` (all seven files),
+and side by side with a fresh copy of the hand-built ShopSmart it gives the same answers on every golden route.
+
 `tests/golden_shopsmart.py` records what the service answers for ShopSmart (`tests/golden/`) and
 `--compare` shows any difference, so a change can prove it kept ShopSmart's results. `tests/test_client_config.py`
 checks the folder rules; `tests/test_templates.py` checks every template and that each client's holds exist in its template; `tests/test_setup_api.py` checks the setup API (`SETUP_TEST_DB=1` also against `test-apps/clinic`).

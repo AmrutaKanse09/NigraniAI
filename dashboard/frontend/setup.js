@@ -36,6 +36,9 @@ const Setup = (() => {
     step: 0, draft: EMPTY(), templates: [], discover: null, busy: false, bound: false,
     conn: null,          // {kind, ...fields}: this page's memory only, never saved
     readOnly: null,      // the last connection test said read-only
+    connOk: false,       // the last connection test connected
+    ack: false,          // Supabase: the admin confirmed that NigraniAI only reads with this full-access key
+    rulesFrom: null,     // where activation takes the starting rules from: "reference" or "template"
     baseline: null, problems: [], activated: null, mockFixtures: {},
   };
 
@@ -89,7 +92,7 @@ const Setup = (() => {
     d.consent = { notice_version: st.consent?.notice_version || er.notice_version, consented_at: st.consent?.consented_at || er.consented_at };
     d.policy = st.policy || {};
     d.retention = st.retention || {};
-    d.log_mapping = { fields: st.log_mapping?.fields || {}, level_map: st.log_mapping?.level_map || {}, defaults: st.log_mapping?.defaults || {} };
+    d.log_mapping = { ...(st.log_mapping || {}), fields: st.log_mapping?.fields || {}, level_map: st.log_mapping?.level_map || {}, defaults: st.log_mapping?.defaults || {} };
     return d;
   }
 
@@ -101,6 +104,7 @@ const Setup = (() => {
                                              entity_map: { ...d.entity_map, erasure: clean(d.entity_map.erasure) } });
     S.baseline = res.baseline || null;
     S.problems = res.problems || [];
+    S.rulesFrom = res.rules_from || null;
   }
 
   const tpl = () => S.templates.find((t) => t.id === S.draft.client.template);
@@ -176,6 +180,7 @@ const Setup = (() => {
           <select name="template" id="tplPick" required><option value="">Select…</option>
             ${S.templates.map((t) => `<option value="${esc(t.id)}" ${c.template === t.id ? "selected" : ""}>${esc(t.name)} — ${esc(t.description)}</option>`).join("")}
           </select></div>
+        <div class="field"><label>Short description (optional)</label><input type="text" name="description" value="${esc(c.description)}" maxlength="300" placeholder="e.g. An Indian e-commerce website"></div>
         <fieldset class="field"><legend>What do you call the people whose data you hold?</legend>
           <div class="two-col">
             <label><span>Singular</span><input type="text" name="singular" value="${esc(c.principal_label?.singular)}" required maxlength="40" placeholder="Customer / Patient / Student" autocomplete="off"></label>
@@ -197,6 +202,11 @@ const Setup = (() => {
           <button type="button" class="btn primary" data-act="test">Test connection</button>
           <span id="testResult" class="test-result${S.readOnly ? " ok" : ""}" ${S.readOnly ? "" : "hidden"}>${S.readOnly ? "✓ Connected, read-only" : ""}</span>
         </div>
+        <div id="ackBox" class="readonly-help" ${S.conn?.kind === "supabase" && S.connOk && !S.readOnly ? "" : "hidden"}>
+          <h4>Supabase keys can't be limited to reading</h4>
+          <p>NigraniAI only ever reads your database: it sends GET requests only, and never stores the key outside this copy's <code>.env</code>.</p>
+          <label class="radio"><input type="checkbox" id="ackFull" ${S.ack ? "checked" : ""}><span>I understand; use this key, read-only by NigraniAI's own rule</span></label>
+        </div>
         <div id="readOnlyHelp" class="readonly-help" hidden>
           <h4>This database user can write</h4>
           <p>NigraniAI only reads. Create a read-only user with this SQL, then test again with it:</p>
@@ -207,8 +217,10 @@ const Setup = (() => {
 
     discover: () => {
       if (!S.discover) return `<div class="setup-loading"><svg class="spin"><use href="#i-pulse"/></svg><p>Discovering tables and personal data…</p></div>`;
-      const d = S.discover;
+      const d = S.discover, ref = d.reference;
       return `<div class="discover-results">
+          ${ref?.match ? `<div class="panel test-result ok">✓ Your database matches the ${esc(tpl()?.name || "")} template's reference setup (${esc(ref.name)}). Its answers are filled in for you on the next steps; keep them and the starting rules will be exactly that setup's.</div>`
+            : ref ? `<p class="muted">Not the ${esc(ref.name)} layout (missing ${esc(ref.missing.slice(0, 3).join(", "))}${ref.missing.length > 3 ? "…" : ""}): answers are suggested from your database instead.</p>` : ""}
           <p class="muted">Found <b>${d.tables?.length || 0}</b> tables and <b>${d.personal_columns?.length || 0}</b> columns that look like personal data (judged from their names; no values are read).
             <button type="button" class="btn ghost sm" data-act="rediscover">Discover again</button></p>
           <details open><summary>Tables</summary>
@@ -258,6 +270,7 @@ const Setup = (() => {
                   <option value="anonymise" ${l.on_erasure === "anonymise" ? "selected" : ""}>Anonymise the rows</option>
                   <option value="keep" ${l.on_erasure === "keep" ? "selected" : ""}>Keep (legal hold)</option>
                   <option value="report" ${l.on_erasure === "report" ? "selected" : ""}>Only report how many remain</option>
+                  <option value="ignore">Not about this person: leave out</option>
                 </select></div>
               ${l.on_erasure === "keep" ? `<p class="muted"><b>Held by:</b> ${esc(l.hold || "no legal rule in this template")}${holdName(l.hold) ? ` (${esc(holdName(l.hold))})` : ""}</p>` : ""}
             </div>`).join("") || `<p class="muted">No tables point at ${esc(em.principal?.table || "this table")}. Check the foreign keys, or go on.</p>`}
@@ -322,11 +335,13 @@ const Setup = (() => {
       const issues = [...(S.problems || []), ...(S.baseline?.issues || [])];
       return `<div class="review-summary">
           <section class="panel"><h3>Company</h3><p>${esc(d.client.name)} · ${esc(tpl()?.name || d.client.template)} · ${esc(singular())} / ${esc(plural())}</p></section>
-          <section class="panel"><h3>Database</h3><p>${esc((DB_KINDS.find((k) => k.value === d.client.database.kind) || {}).label || "—")} · ${S.readOnly ? "tested, read-only" : "test it again before going live"}</p></section>
+          <section class="panel"><h3>Database</h3><p>${esc((DB_KINDS.find((k) => k.value === d.client.database.kind) || {}).label || "—")} · ${
+            !S.connOk ? "go back to Connect database and test it again (the connection is never saved)" : S.readOnly ? "tested, read-only" : "tested; NigraniAI only reads (confirmed)"}</p></section>
           <section class="panel"><h3>${esc(plural())}</h3><p>${esc(em.principal?.table)} (id: ${esc(em.principal?.id)})</p></section>
           <section class="panel"><h3>Linked data</h3><p>${em.linked.map((l) => `${esc(l.label)}: ${esc(l.on_erasure)}${l.hold ? ` (${esc(l.hold)})` : ""}`).join(" · ") || "none"}</p></section>
           <section class="panel"><h3>Consent and erasure columns</h3><p>${Object.entries({ ...clean(d.consent), ...clean(em.erasure) }).map(([k, v]) => `${esc(k.replace(/_/g, " "))}: ${esc(v)}`).join(" · ") || "none"}</p></section>
-          <section class="panel"><h3>Purposes and retention</h3><p>${purposes().length} purposes, ${rules().length} retention rules</p></section>
+          <section class="panel"><h3>Purposes and retention</h3><p>${purposes().length} purposes, ${rules().length} retention rules.
+            ${S.rulesFrom === "reference" ? `Starting rules: the ${esc(S.discover?.reference?.name || "reference")} setup, unchanged.` : S.rulesFrom === "template" ? `Starting rules: built from the ${esc(tpl()?.name || "")} template and your answers.` : ""}</p></section>
           <section class="panel"><h3>Logs</h3><p>${d.client.logs.source === "log_service" ? "Sent to the log service" : "Already in NigraniAI's log tables"}</p></section>
           <section class="panel ${issues.length ? "warn" : "ok"}"><h3>Checks</h3>${issues.length
             ? `<p>Fix these before activating:</p><ul class="disc-list">${issues.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`
@@ -379,7 +394,7 @@ const Setup = (() => {
   function renderActivated(el) {
     const a = S.activated;
     el.innerHTML = `<div class="setup-shell"><div class="panel setup-body setup-done">
-        <section class="panel ok"><h3>✓ ${esc(S.draft.client.name || "The client")} is activated</h3>
+        <section class="panel ok"><h3>✓ ${esc(S.draft.client.name || "The client")} is activated${a.restarting ? " — starting its dashboard…" : ""}</h3>
           <p>Its client folder is <code>${esc(a.client_dir || "")}</code>.</p></section>
         ${a.env_lines?.length ? `<section class="panel"><h3>Add to the new client's <code>.env</code></h3>
           <p class="muted">Fill in the placeholders with the read-only settings you tested; they were not saved anywhere.</p>
@@ -418,28 +433,55 @@ const Setup = (() => {
     }) };
   }
 
+  function applyReference() {
+    // The template's reference setup (e.g. the ShopSmart demo shop), when the database matches it.
+    const ref = S.discover.reference;
+    const em = JSON.parse(JSON.stringify(ref.entity_map));
+    delete em.config_version;
+    S.draft.entity_map = { linked: [], sessions: null, activity_signals: [], ...em, erasure: em.erasure || {} };
+    S.draft.consent = { ...ref.consent };
+    if (ref.log_mapping) { const lm = { ...ref.log_mapping }; delete lm.config_version; S.draft.log_mapping = lm; }
+  }
+
   function linkedFromDiscovery() {
-    // Tables whose foreign keys point at the principal table; sign-in sessions are recognised by name.
+    // Tables linked to the principal table (declared or inferred from column names); sign-in sessions
+    // are recognised by name. A database matching the template's reference setup gets that setup instead.
     const em = S.draft.entity_map;
     const pt = em.principal?.table;
+    const ref = S.discover?.reference;
+    if (ref?.match && pt === ref.entity_map.principal.table) {
+      const keep = em.principal;
+      applyReference();
+      S.draft.entity_map.principal = { ...S.draft.entity_map.principal, ...keep };
+      return;
+    }
     const hints = tpl()?.table_hints || [];
     const linked = [];
     em.sessions = null;
+    const auth = em.principal?.auth_link;
+    for (const t of auth ? S.discover?.tables || [] : []) {          // sessions held against the sign-in account
+      if (!em.sessions && /(login|session|refresh_token)s?$/i.test(t.name) && has(t.name, "user_id"))
+        em.sessions = clean({ table: t.name, via_auth: "user_id", revoked: has(t.name, "revoked") ? "revoked" : "",
+                              expires_at: has(t.name, "expires_at") ? "expires_at" : "", created_at: has(t.name, "created_at") ? "created_at" : "" });
+    }
     for (const fk of S.discover?.foreign_keys || []) {
-      if (fk.ref_table !== pt || fk.table === pt) continue;
+      if (fk.ref_table !== pt || fk.table === pt || fk.table === auth?.table) continue;
       if (!em.sessions && /(login|session|refresh_token)s?$/i.test(fk.table)) {
         em.sessions = clean({ table: fk.table, via: fk.column, revoked: has(fk.table, "revoked") ? "revoked" : "",
                               expires_at: has(fk.table, "expires_at") ? "expires_at" : "", created_at: has(fk.table, "created_at") ? "created_at" : "" });
         continue;
       }
       const h = hints.find((x) => new RegExp(x.pattern, "i").test(fk.table));
-      linked.push({ table: fk.table, via: fk.column, label: titleOf(fk.table), on_erasure: h?.on_erasure || "report", ...(h?.hold ? { hold: h.hold } : {}) });
+      linked.push({ table: fk.table, via: fk.column, label: h?.label || titleOf(fk.table), on_erasure: h?.on_erasure || "report",
+                    ...(h?.hold ? { hold: h.hold } : {}), ...(h?.activity ? { _activity: true } : {}) });
     }
     em.linked = linked;
+    const viaOf = (x) => (x.via ? { via: x.via } : { via_auth: x.via_auth });
     em.activity_signals = [
-      ...(em.sessions?.created_at ? [{ table: em.sessions.table, via: em.sessions.via, time: "created_at", label: "Sign-in" }] : []),
-      ...linked.filter((l) => has(l.table, "created_at")).map((l) => ({ table: l.table, via: l.via, time: "created_at", label: l.label })),
+      ...(em.sessions?.created_at ? [{ table: em.sessions.table, ...viaOf(em.sessions), time: "created_at", label: "Sign-in" }] : []),
+      ...linked.filter((l) => l._activity && has(l.table, "created_at")).map((l) => ({ table: l.table, via: l.via, time: "created_at", label: l.label })),
     ];
+    linked.forEach((l) => delete l._activity);
   }
 
   async function saveStep() {
@@ -448,15 +490,22 @@ const Setup = (() => {
     if (id === "company") {
       const f = formData("companyForm"); if (!f) return false;
       const t = S.templates.find((x) => x.id === f.template);
-      d.client = { ...d.client, name: f.name.trim(), template: f.template, industry: f.template, description: t?.description || d.client.description,
+      d.client = { ...d.client, name: f.name.trim(), template: f.template, industry: f.template, description: f.description.trim() || t?.description || "",
                    principal_label: { singular: f.singular.trim(), plural: f.plural.trim() } };
     } else if (id === "connect") {
       if (!formData("connectForm")) return false;
-      if (S.readOnly !== true) { showError("Test the connection with a read-only user first."); return false; }
+      const supabaseOk = S.conn?.kind === "supabase" && S.connOk && S.ack;
+      if (S.readOnly !== true && !supabaseOk) {
+        showError(S.conn?.kind === "supabase" && S.connOk ? "Confirm that NigraniAI only reads with this key, or use a read-only database user."
+                                                         : "Test the connection with a read-only user first.");
+        return false;
+      }
       d.client.database = { ...d.client.database, kind: S.conn.kind };
     } else if (id === "discover") {
       if (!S.discover) { showError("Discovery hasn't finished yet."); return false; }
-      if (!d.entity_map.principal && S.discover.principal_candidates?.[0]) pickPrincipal(S.discover.principal_candidates[0].table, false);
+      const ref = S.discover.reference;
+      if (ref?.match && (!d.entity_map.principal || d.entity_map.principal.table === ref.entity_map.principal.table)) applyReference();
+      else if (!d.entity_map.principal && S.discover.principal_candidates?.[0]) pickPrincipal(S.discover.principal_candidates[0].table, false);
     } else if (id === "users") {
       const f = formData("usersForm"); if (!f) return false;
       const before = d.entity_map.principal?.table;
@@ -521,7 +570,7 @@ const Setup = (() => {
     if (!S.conn && !MOCK) { showError("Go back to Connect database and test the connection first."); return; }
     setBusy(true);
     try {
-      S.discover = await api("POST", "/discover", S.conn || {});
+      S.discover = await api("POST", "/discover", { ...(S.conn || {}), template: S.draft.client.template });
       render();
     } catch (e) { showError(e.message); }
     finally { setBusy(false); }
@@ -537,17 +586,22 @@ const Setup = (() => {
     try {
       const res = await api("POST", "/test-db", S.conn);
       S.readOnly = res.read_only === true;
+      S.connOk = !!res.ok;
+      S.ack = false;
+      $("ackBox").hidden = !(f_kind() === "supabase" && res.ok && !S.readOnly);
       el.hidden = false;
       el.className = `test-result ${res.ok && S.readOnly ? "ok" : "bad"}`;
       el.textContent = !res.ok ? `✗ ${(res.problems || []).join(" ") || "Could not connect"}`
         : S.readOnly ? "✓ Connected, read-only" : res.read_only === false ? "✗ Connected, but this user can write"
         : `? Connected, but read-only access could not be confirmed. ${(res.problems || []).join(" ")}`;
-      $("readOnlyHelp").hidden = res.read_only !== false;
+      $("readOnlyHelp").hidden = res.read_only !== false || f_kind() === "supabase";
       if (res.read_only === false) $("roSql").textContent = res.read_only_sql || "";
       if (S.readOnly) S.discover = null;          // a new connection: discover again
     } catch (e) { S.readOnly = null; el.hidden = true; showError(e.message); }
     finally { setBusy(false); }
   }
+
+  const f_kind = () => S.conn?.kind || "";
 
   async function checkLogs() {
     setBusy(true);
@@ -565,9 +619,22 @@ const Setup = (() => {
 
   async function activate() {
     if ((S.problems || []).length || S.baseline?.issues?.length) { render(); showError("Fix the checks listed above first."); return; }
-    S.activated = await api("POST", "/activate");
+    S.activated = await api("POST", "/activate", S.conn ? { connection: S.conn, acknowledged_full_access: !!S.ack } : {});
     toast("Client activated", true);
     render();
+    if (S.activated.restarting) waitForRestart();
+  }
+
+  async function waitForRestart() {
+    // The service restarts as the new client (demo copies); open the dashboard when it is back.
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const h = await (await fetch(`${BASE}/api/health`, { cache: "no-store" })).json();
+        if (h.ok && !h.setup_required) { location.hash = "#dashboard"; location.reload(); return; }
+      } catch {}
+    }
+    toast("The service did not come back: check its terminal");
   }
 
   function copy(id) {
@@ -601,8 +668,9 @@ const Setup = (() => {
     });
     root.addEventListener("change", (e) => {
       const t = e.target;
-      if (t.id === "dbKind") { S.readOnly = null; return renderDbFields(t.value); }
-      if (t.closest("#connectForm")) { S.readOnly = null; return; }       // changed settings must be tested again
+      if (t.id === "ackFull") { S.ack = t.checked; return; }
+      if (t.id === "dbKind") { S.readOnly = null; S.connOk = false; return renderDbFields(t.value); }
+      if (t.closest("#connectForm")) { S.readOnly = null; S.connOk = false; S.ack = false; return; }   // changed settings must be tested again
       if (t.id === "principalPick") { pickPrincipal(t.value, false); return render(); }
       if (t.id === "tplPick") {
         const tp = S.templates.find((x) => x.id === t.value);
@@ -612,7 +680,12 @@ const Setup = (() => {
         return;
       }
       if (t.dataset.linked !== undefined) {
-        const l = S.draft.entity_map.linked[Number(t.dataset.linked)];
+        const i = Number(t.dataset.linked), l = S.draft.entity_map.linked[i];
+        if (t.value === "ignore") {
+          S.draft.entity_map.linked.splice(i, 1);
+          S.draft.entity_map.activity_signals = (S.draft.entity_map.activity_signals || []).filter((x) => x.table !== l.table);
+          return render();
+        }
         l.on_erasure = t.value;
         if (t.value === "keep" && !l.hold) l.hold = tpl()?.retention?.find((r) => r.type === "legal_minimum")?.id;
         if (t.value !== "keep") delete l.hold;

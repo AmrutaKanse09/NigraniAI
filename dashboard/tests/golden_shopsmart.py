@@ -138,6 +138,7 @@ def main():
     ap.add_argument("--compare", action="store_true", help="compare with the saved golden files instead of saving")
     ap.add_argument("--only", help="comma-separated names: " + ",".join(ROUTES))
     ap.add_argument("--login", metavar="EMAIL", help="sign in with this account instead of NIGRANI_TEST_TOKEN")
+    ap.add_argument("--dir", help="folder for the golden files (default tests/golden)")
     a = ap.parse_args()
 
     base = os.getenv("NIGRANI_TEST_URL", "http://localhost:8091").rstrip("/")
@@ -149,12 +150,13 @@ def main():
     if unknown:
         sys.exit(f"unknown name(s): {', '.join(unknown)}")
 
-    GOLDEN.mkdir(exist_ok=True)
+    golden = Path(a.dir).expanduser() if a.dir else GOLDEN
+    golden.mkdir(parents=True, exist_ok=True)
     changed = 0
     for name in names:
         route, live = ROUTES[name]
         now = drop(normalise(fetch(base, token, route)), IGNORE.get(name, []))
-        f = GOLDEN / f"{name}.json"
+        f = golden / f"{name}.json"
         if not a.compare:
             f.write_text(json.dumps(now, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
             print(f"saved   {name:17} {route}{'  (live logs)' if live else ''}")
